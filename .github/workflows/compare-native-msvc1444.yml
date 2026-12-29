@@ -1,0 +1,205 @@
+name: Compare Native with MSVC 14.44
+on:
+  push:
+    paths: ['.github/workflows/compare-native-msvc1444.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [dll, maker]
+    steps:
+      - name: Build from verified source archive and compare SHA-256
+        shell: pwsh
+        env:
+          COMPONENT: ${{ matrix.component }}
+          CARGO_INCREMENTAL: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Native-3.1.1-source.zip'
+          Invoke-WebRequest $url -OutFile source.zip
+          if ((Get-FileHash source.zip).Hash -ne 'c04f1baecb13b434520edd7b01aa82ce4f87fc7bf548f980b1f8501468d7287f') { throw 'Wrong source archive hash' }
+          Expand-Archive source.zip source
+          Set-Location source/Suspect-Native-3.1.1-source/native
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
+          if (Test-Path (Join-Path $sdk dxc.exe)) {
+            $env:DXC = Join-Path $sdk dxc.exe
+            $env:PATH = "$sdk;$env:PATH"
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ toolchain not found' }
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'suspect-vcvars.cmd'
+          @('@echo off', ('call "{0}" -vcvars_ver=14.44' -f $vcvars), 'if errorlevel 1 exit /b 1', 'set') | Set-Content $batch -Encoding ascii
+          foreach ($line in (& cmd.exe /d /c $batch)) {
+            if ($line -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
+          }
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          $version = (Get-Item -LiteralPath $linker).VersionInfo
+          if ($version.FileMajorPart -ne 14 -or $version.FileMinorPart -ne 44) { throw "Expected MSVC linker 14.44, got $($version.FileVersion)" }
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linker
+          "Selected MSVC linker: $($version.FileVersion)" >> $env:GITHUB_STEP_SUMMARY
+          rustc -vV
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $name = if ($env:COMPONENT -eq 'dll') { 'suspect_native' } else { 'suspect-native-maker' }
+          $found = @(
+            foreach ($package in $metadata.packages) {
+              foreach ($target in $package.targets) {
+                if (($target.name -replace '-', '_') -eq ($name -replace '-', '_')) {
+                  if (($env:COMPONENT -eq 'dll' -and $target.crate_types -contains 'cdylib') -or ($env:COMPONENT -eq 'maker' -and $target.kind -contains 'bin')) {
+                    [PSCustomObject]@{ Package = $package.name; Target = $target.name }
+                  }
+                }
+              }
+            }
+          )
+          if ($found.Count -ne 1) {
+            $metadata.packages | ForEach-Object { $_.targets | Select-Object name,kind,crate_types | ConvertTo-Json -Compress }
+            throw "Expected a single Cargo target for $name; found $($found.Count)"
+          }
+          $selected = $found[0]
+          "Cargo package: $($selected.Package); target: $($selected.Target); profile: release" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($env:COMPONENT -eq 'dll') {
+            cargo build --locked --release --target x86_64-pc-windows-msvc -p $selected.Package --lib
+          } else {
+            cargo build --locked --release --target x86_64-pc-windows-msvc -p $selected.Package --bin $selected.Target
+          }
+          $file = if ($env:COMPONENT -eq 'dll') { 'suspect_native.dll' } else { 'suspect-native-maker.exe' }
+          $artifact = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/$file"
+          $expected = if ($env:COMPONENT -eq 'dll') { 'f5a082eb633a17428541319f38c6eb6784ce5ee2ef960337ea8c55aefde20701' } else { '32ecdca99c576acd31de8fc0e0af636411c6cc1539fbf5c3fa9c26f9da415236' }
+          $rebuilt = (Get-FileHash -LiteralPath $artifact).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $artifact).Length
+          @('', "Component: $file", "Recompiled bytes: $size", "Extracted SHA-256: $expected", "Recompiled SHA-256: $rebuilt", "Exact match: $($expected -eq $rebuilt)") | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Invoke-WebRequest ($url.Replace('-source.zip', '.exe')) -OutFile published-native.exe
+          if ((Get-FileHash published-native.exe).Hash -ne '567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd') { throw 'Wrong Native executable hash' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          import collections
+          import hashlib
+          import json
+          import os
+          import struct
+          import sys
+          import zlib
+          from pathlib import Path
+          import capstone as cs
+          import pefile
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          component = os.environ['COMPONENT']
+          rebuild = Path(sys.argv[1]).read_bytes()
+          native = pefile.PE('published-native.exe', fast_load=True)
+          blob = next(s.get_data() for s in native.sections if s.Name.startswith(b'.rdata'))
+          offset, length = (2534258, 9829893) if component == 'dll' else (12364215, 118499)
+          release = zlib.decompress(blob[offset:offset + length], -15)
+          if digest(release) != sys.argv[2].lower():
+              raise ValueError('Embedded component does not match the previous extraction')
+
+          def inspect(data):
+              pe = pefile.PE(data=data)
+              sections = {}
+              for section in pe.sections:
+                  name = section.Name.rstrip(b'\x00').decode('ascii', 'replace')
+                  sections[name] = (section.SizeOfRawData, section.Misc_VirtualSize, digest(section.get_data()), bool(section.Characteristics & 0x20000000))
+              imports = set()
+              for table in ('DIRECTORY_ENTRY_IMPORT', 'DIRECTORY_ENTRY_DELAY_IMPORT'):
+                  for dll in getattr(pe, table, []):
+                      for symbol in dll.imports:
+                          name = symbol.name.decode('ascii', 'replace') if symbol.name else f'ordinal:{symbol.ordinal}'
+                          imports.add(f'{dll.dll.decode().lower()}!{name}')
+              exports = {}
+              table = getattr(pe, 'DIRECTORY_ENTRY_EXPORT', None)
+              if table:
+                  for symbol in table.symbols:
+                      name = symbol.name.decode('ascii', 'replace') if symbol.name else f'ordinal:{symbol.ordinal}'
+                      exports[name] = {'rva': symbol.address, 'forwarder': symbol.forwarder.decode('ascii', 'replace') if symbol.forwarder else None}
+              resources = {}
+              def walk(entries, path=()):
+                  for entry in entries:
+                      key = path + (str(entry.name) if entry.name else str(entry.id),)
+                      if hasattr(entry, 'directory'):
+                          walk(entry.directory.entries, key)
+                      elif hasattr(entry, 'data'):
+                          item = entry.data.struct
+                          resources['/'.join(key)] = digest(pe.get_data(item.OffsetToData, item.Size))
+              tree = getattr(pe, 'DIRECTORY_ENTRY_RESOURCE', None)
+              if tree:
+                  walk(tree.entries)
+              normalized = bytearray(data)
+              def clear(offset, size):
+                  if 0 <= offset <= len(normalized)-size:
+                      normalized[offset:offset+size] = bytes(size)
+              clear(pe.FILE_HEADER.get_field_absolute_offset('TimeDateStamp'), 4)
+              clear(pe.OPTIONAL_HEADER.get_field_absolute_offset('CheckSum'), 4)
+              for entry in getattr(pe, 'DIRECTORY_ENTRY_DEBUG', []):
+                  clear(entry.struct.get_field_absolute_offset('TimeDateStamp'), 4)
+                  start = entry.struct.PointerToRawData
+                  if data[start:start+4] == b'RSDS':
+                      clear(start+4, entry.struct.SizeOfData-4)
+              return pe, sections, imports, exports, resources, normalized
+
+          def function_fingerprints(pe):
+              md = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_64)
+              md.detail = True
+              counts = collections.Counter()
+              raw_counts = collections.Counter()
+              unique_ranges = set()
+              for item in getattr(pe, 'DIRECTORY_ENTRY_EXCEPTION', []):
+                  start, end = item.struct.BeginAddress, item.struct.EndAddress
+                  if (start, end) in unique_ranges or not 0 < end-start < 200000:
+                      continue
+                  unique_ranges.add((start, end))
+                  body = pe.get_data(start, end-start)
+                  if len(body) != end-start:
+                      continue
+                  raw_counts[digest(body)] += 1
+                  buf = bytearray(body)
+                  consumed = 0
+                  for insn in md.disasm(body, start):
+                      idx = insn.address - start
+                      consumed = idx + insn.size
+                      if insn.disp_size and any(op.type == cs.x86.X86_OP_MEM and op.mem.base == cs.x86.X86_REG_RIP for op in insn.operands):
+                          at = idx + insn.disp_offset
+                          buf[at:at+insn.disp_size] = bytes(insn.disp_size)
+                      if insn.imm_size and (insn.group(cs.CS_GRP_JUMP) or insn.group(cs.CS_GRP_CALL)) and any(op.type == cs.x86.X86_OP_IMM and not start <= op.imm < end for op in insn.operands):
+                          at = idx + insn.imm_offset
+                          buf[at:at+insn.imm_size] = bytes(insn.imm_size)
+                  if consumed == len(body):
+                      counts[digest(buf)] += 1
+              return raw_counts, counts
+
+          a, sa, ia, ea, ra, na = inspect(release)
+          b, sb, ib, eb, rb, nb = inspect(rebuild)
+          fa, ma = function_fingerprints(a)
+          fb, mb = function_fingerprints(b)
+          report = {
+              'component': component,
+              'metadata_normalized_file_equal': na == nb,
+              'metadata_normalized_diff_bytes_at_same_offset': sum(x != y for x,y in zip(na,nb)) + abs(len(na)-len(nb)),
+              'published_linker': [a.OPTIONAL_HEADER.MajorLinkerVersion, a.OPTIONAL_HEADER.MinorLinkerVersion],
+              'rebuilt_linker': [b.OPTIONAL_HEADER.MajorLinkerVersion, b.OPTIONAL_HEADER.MinorLinkerVersion],
+              'sections': {name: {'published': sa.get(name), 'rebuilt': sb.get(name), 'equal': sa.get(name)==sb.get(name)} for name in sorted(sa.keys()|sb.keys())},
+              'published_only_imports': sorted(ia-ib), 'rebuilt_only_imports': sorted(ib-ia),
+              'published_only_exports': sorted(ea.keys()-eb.keys()), 'rebuilt_only_exports': sorted(eb.keys()-ea.keys()),
+              'changed_forwarders': sorted(k for k in ea.keys()&eb.keys() if ea[k]['forwarder'] != eb[k]['forwarder']),
+              'published_exports': ea, 'rebuilt_exports': eb,
+              'changed_resource_entries': sorted(k for k in ra.keys()|rb.keys() if ra.get(k)!=rb.get(k)),
+              'overlay_bytes': [len(x.get_overlay() or b'') for x in (a,b)],
+              'exact_unwind_range_matches': [sum(fa.values()),sum(fb.values()),sum((fa&fb).values())],
+              'address_normalized_unwind_range_matches': [sum(ma.values()),sum(mb.values()),sum((ma&mb).values())],
+          }
+          text = json.dumps(report, indent=2)
+          print(text)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+              out.write('\n' + '\n'.join('    '+line for line in text.splitlines())+'\n')
+          '@ | Set-Content compare_pe.py -Encoding utf8
+          python compare_pe.py $artifact $expected
