@@ -1,0 +1,46 @@
+name: Inspect published build metadata
+on:
+  push:
+    paths: ['.github/workflows/release-build-metadata.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Read metadata from the verified release archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1'
+          Invoke-WebRequest "$base/Suspect-Classic-3.1.0.zip" -OutFile classic.zip
+          Invoke-WebRequest "$base/Suspect-Native-3.1.1-source.zip" -OutFile native.zip
+          if ((Get-FileHash classic.zip).Hash -ne 'd73799c38733a78cdb1904029cbab50679db32313f56635da717a8e3b1265e13') { throw 'Classic archive mismatch' }
+          if ((Get-FileHash native.zip).Hash -ne 'c04f1baecb13b434520edd7b01aa82ce4f87fc7bf548f980b1f8501468d7287f') { throw 'Native source archive mismatch' }
+          @'
+          from pathlib import PurePosixPath
+          import json
+          import re
+          import zipfile
+
+          with zipfile.ZipFile('classic.zip') as archive:
+              manifests = [name for name in archive.namelist() if PurePosixPath(name).name.lower() == 'build-info.json']
+              print('Classic build manifests:', len(manifests))
+              for name in manifests:
+                  info = json.loads(archive.read(name).decode('utf-8-sig'))
+                  print(json.dumps({key: info[key] for key in ('version', 'commit', 'dirty', 'cpuTarget', 'profile', 'tag', 'sha256') if key in info}, indent=2))
+          with zipfile.ZipFile('native.zip') as archive:
+              for item in archive.infolist():
+                  path = PurePosixPath(item.filename)
+                  if len(path.parts) > 3 or item.file_size > 100000:
+                      continue
+                  if path.name.lower() in {'readme.md', 'config.toml', 'rust-toolchain.toml', 'building.md'}:
+                      body = archive.read(item).decode('utf-8', 'replace')
+                      lines = [line for line in body.splitlines() if re.search(r'cargo build|rustflags|target-cpu|toolchain|strip|remap|profile|build.ps1', line, re.I)]
+                      if lines:
+                          print(path, '\n' + '\n'.join(lines[:40]))
+          '@ | Set-Content metadata.py -Encoding utf8
+          python metadata.py | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          if ($LASTEXITCODE -ne 0) { throw 'Metadata inspection failed' }
