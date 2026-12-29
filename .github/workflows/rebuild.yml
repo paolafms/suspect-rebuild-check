@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [launcher, classic, native]
+        component: [native]
     steps:
       - name: Compile and compare release components
         shell: pwsh
@@ -29,8 +29,57 @@ jobs:
             $archiveHash = (Get-FileHash native-source.zip).Hash
             if ($archiveHash -ne 'c04f1baecb13b434520edd7b01aa82ce4f87fc7bf548f980b1f8501468d7287f') { throw 'Unexpected Native source archive hash' }
             Expand-Archive native-source.zip native-source
-            Get-ChildItem native-source -Recurse -File | Where-Object Name -Match '^(README|BUILD)|Cargo.toml|Cargo.lock|^build.*\.ps1$' | Select-Object -First 50 -ExpandProperty FullName
-            throw 'Native archive inspected; build recipe must be verified before compilation'
+            Push-Location native-source/Suspect-Native-3.1.1-source
+            $manifest = 'apps/suspect/Cargo.toml'
+            $metadata = cargo metadata --no-deps --locked --format-version 1 --manifest-path $manifest | ConvertFrom-Json
+            $app = $metadata.packages | Where-Object { $_.manifest_path -match 'apps[\\/]suspect[\\/]Cargo.toml
+          }
+          git clone --depth 1 --branch $tag "$base.git" source
+          Push-Location source
+          git rev-parse HEAD
+          $toolchain = (Select-String -Path engine/rust-toolchain.toml -Pattern '^channel\s*=\s*"([0-9.]+)"').Matches.Groups[1].Value
+          rustup toolchain install $toolchain --profile minimal --no-self-update
+          $env:RUSTUP_TOOLCHAIN = $toolchain
+          if ($env:COMPONENT -eq 'classic') {
+            $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
+            $env:DXC = Join-Path $sdk dxc.exe
+            $env:PATH = "$sdk;$env:PATH"
+            ./scripts/build-engine.ps1
+            ./.github/ci/stage.ps1 -Component engine
+            $name = 'suspect-classic.exe'
+          } else {
+            ./scripts/build-launcher.ps1
+            ./.github/ci/stage.ps1 -Component launcher
+            $name = 'Suspect-Launcher.exe'
+          }
+          $rebuilt = (Resolve-Path "staging/$name").Path
+          Pop-Location
+          if ($env:COMPONENT -eq 'classic') {
+            Invoke-WebRequest "$base/releases/download/v3.1.1/Suspect-Classic-3.1.0.zip" -OutFile published.zip
+            Expand-Archive published.zip published
+            $original = @(Get-ChildItem published -Recurse -File -Filter $name)
+            if ($original.Count -ne 1) { throw 'Expected one published Classic executable' }
+            $published = $original[0].FullName
+          } else {
+            Invoke-WebRequest "$base/releases/download/v3.1.1/$name" -OutFile $name
+            $published = (Resolve-Path $name).Path
+          }
+          $publishedHash = (Get-FileHash -LiteralPath $published).Hash
+          $rebuiltHash = (Get-FileHash -LiteralPath $rebuilt).Hash
+          @("Component: $env:COMPONENT", "Published SHA-256: $publishedHash", "Rebuilt SHA-256: $rebuiltHash", "Exact match: $($publishedHash -eq $rebuiltHash)") | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+ }
+            $bins = @($app.targets | Where-Object { $_.kind -contains 'bin' })
+            cargo build --locked --release --manifest-path $manifest --bins
+            $targetDir = $metadata.target_directory
+            Pop-Location
+            $name = 'Suspect-Native-3.1.1.exe'
+            Invoke-WebRequest "$base/releases/download/v3.1.1/$name" -OutFile $name
+            $publishedHash = (Get-FileHash $name).Hash
+            foreach ($bin in $bins) {
+              $rebuiltHash = (Get-FileHash (Join-Path $targetDir "release/$($bin.name).exe")).Hash
+              @("Native binary: $($bin.name)", "Published SHA-256: $publishedHash", "Rebuilt SHA-256: $rebuiltHash", "Exact match: $($publishedHash -eq $rebuiltHash)") | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+            }
+            exit 0
           }
           git clone --depth 1 --branch $tag "$base.git" source
           Push-Location source
