@@ -1,0 +1,38 @@
+name: Compare recorded rebuilds
+on:
+  push:
+    paths: ['.github/workflows/compare-recorded-builds.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Verify release assets and compare recorded build hashes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Rebuilt SHA-256 values printed by upstream build scripts in run 52525713938.
+          $base = 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1'
+          $launcher = 'Suspect-Launcher.exe'
+          $classic = 'Suspect-Classic-3.1.0.zip'
+          Invoke-WebRequest "$base/$launcher" -OutFile $launcher
+          Invoke-WebRequest "$base/$classic" -OutFile $classic
+          $launcherHash = (Get-FileHash $launcher).Hash
+          if ($launcherHash -ne '9c4c07d0c2cb47574168085b9b388922b6c62122b980c21102d109ed7afe662e') { throw 'Unexpected Launcher release hash' }
+          if ((Get-FileHash $classic).Hash -ne 'd73799c38733a78cdb1904029cbab50679db32313f56635da717a8e3b1265e13') { throw 'Unexpected Classic release archive hash' }
+          Expand-Archive $classic extracted
+          $engines = @(Get-ChildItem extracted -Recurse -File | Where-Object Name -In @('suspect-classic.exe', 'victory-suspect.exe', 'suspect.exe'))
+          $records = @(@{ Name = $launcher; Published = $launcherHash; Built = '96ec631858f23088b9032cde5c80dd6933fa7dea1c3ff563e8222b2b5cfb7ac6' })
+          foreach ($engine in $engines) {
+            $records += @{ Name = $engine.Name; Published = (Get-FileHash $engine.FullName).Hash; Built = 'd5d4d6688e041f28d1e8375928c7ed363d750f8b6d3616e6cb23dfdb8ae3c596' }
+          }
+          foreach ($record in $records) {
+            @($record.Name, "Published SHA-256: $($record.Published)", "Rebuilt SHA-256: $($record.Built)", "Exact match: $($record.Published -eq $record.Built)", '') | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
+          if (!$engines.Count) {
+            Get-ChildItem extracted -Recurse -File -Filter *.exe | Select-Object -ExpandProperty Name
+            throw 'Expected Classic engine filename not found in the archive'
+          }
