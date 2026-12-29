@@ -52,8 +52,11 @@ jobs:
           }
           $selected = $found[0]
           "Cargo package: $($selected.Package); target: $($selected.Target); profile: release" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
-          $targetArgs = if ($env:COMPONENT -eq 'dll') { @('--lib') } else { @('--bin', $selected.Target) }
-          cargo build --locked --release --target x86_64-pc-windows-msvc -p $selected.Package @targetArgs
+          if ($env:COMPONENT -eq 'dll') {
+            cargo build --locked --release --target x86_64-pc-windows-msvc -p $selected.Package --lib
+          } else {
+            cargo build --locked --release --target x86_64-pc-windows-msvc -p $selected.Package --bin $selected.Target
+          }
           $file = if ($env:COMPONENT -eq 'dll') { 'suspect_native.dll' } else { 'suspect-native-maker.exe' }
           $artifact = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/$file"
           $expected = if ($env:COMPONENT -eq 'dll') { 'f5a082eb633a17428541319f38c6eb6784ce5ee2ef960337ea8c55aefde20701' } else { '32ecdca99c576acd31de8fc0e0af636411c6cc1539fbf5c3fa9c26f9da415236' }
