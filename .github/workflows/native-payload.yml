@@ -36,27 +36,29 @@ jobs:
                       continue
                   lines = source.read(item).decode('utf-8', 'replace').splitlines()
                   selected = {i for n, line in enumerate(lines) if re.search(r'D3D12Core\.dll|d3d12SDKLayers\.dll|include_bytes!.*(?:d3d12|agility)|embed.*agility|agility.*embed', line, re.I) for i in range(max(0,n-2), min(len(lines),n+3))}
+                  if item.filename.endswith('/apps/suspect/src/packed.rs') or item.filename.endswith('/apps/suspect/build.rs'):
+                      selected.update(range(len(lines)) if item.filename.endswith('/packed.rs') else range(234, min(len(lines), 335)))
                   if selected:
                       summary(item.filename)
-                      for i in sorted(selected)[:65]:
+                      for i in sorted(selected)[:180]:
                           summary(f'{i+1}: {lines[i]}')
 
           data = Path('native.exe').read_bytes()
           outer = pefile.PE(data=data, fast_load=True)
           section = next(s for s in outer.sections if s.Name.startswith(b'.rdata'))
           payload = section.get_data()
-          signature = [('zstd', bytes.fromhex('28b52ffd')), ('gzip', bytes.fromhex('1f8b08')), ('xz', bytes.fromhex('fd377a585a00'))]
+          signature = [('zstd', bytes.fromhex('28b52ffd')), ('gzip', bytes.fromhex('1f8b08')), ('xz', bytes.fromhex('fd377a585a00'))] + [('zlib', bytes.fromhex(s)) for s in ('7801','785e','789c','78da')]
           for kind, magic in signature:
               for match in re.finditer(re.escape(magic), payload):
                   start = match.start()
                   try:
-                      decoder = (zstandard.ZstdDecompressor(max_window_size=65536).decompressobj() if kind == 'zstd' else zlib.decompressobj(31) if kind == 'gzip' else lzma.LZMADecompressor(memlimit=128*1024**2))
+                      decoder = (zstandard.ZstdDecompressor(max_window_size=65536).decompressobj() if kind == 'zstd' else zlib.decompressobj(31) if kind == 'gzip' else zlib.decompressobj() if kind == 'zlib' else lzma.LZMADecompressor(memlimit=128*1024**2))
                       output = bytearray()
                       end = start
                       while end < len(payload) and not decoder.eof:
                           block = payload[end:end+8192]
                           end += len(block)
-                          output.extend(decoder.decompress(block))
+                          output.extend(decoder.decompress(block, 64*1024**2 - len(output) + 1) if kind in ('zlib', 'gzip') else decoder.decompress(block))
                           if len(output) > 64*1024**2:
                               break
                       if not decoder.eof or len(output) < 100000:
