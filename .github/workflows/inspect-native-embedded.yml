@@ -1,0 +1,73 @@
+name: Identify embedded Native libraries
+on:
+  push:
+    paths: ['.github/workflows/inspect-native-embedded.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Identify nested PE files and test public Classic revision availability
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://github.com/DKSus17/Suspect'
+          $asset = 'Suspect-Native-3.1.1.exe'
+          Invoke-WebRequest "$base/releases/download/v3.1.1/$asset" -OutFile $asset
+          if ((Get-FileHash $asset).Hash -ne '567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd') { throw 'Unexpected Native hash' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26
+          if ($LASTEXITCODE -ne 0) { throw 'pefile installation failed' }
+          @'
+          import json
+          import os
+          import re
+          import struct
+          import sys
+          from pathlib import Path
+          import pefile
+
+          source = Path(sys.argv[1]).read_bytes()
+          outer = pefile.PE(data=source, fast_load=True)
+          rdata = next(section for section in outer.sections if section.Name.startswith(b'.rdata'))
+          data = rdata.get_data()
+          result = []
+          for match in re.finditer(b'MZ', data):
+              start = match.start()
+              if len(data) - start < 256:
+                  continue
+              header = struct.unpack_from('<I', data, start + 60)[0]
+              if not 64 <= header <= 4096 or data[start + header:start + header + 4] != b'PE\0\0':
+                  continue
+              try:
+                  nested = pefile.PE(data=data[start:], fast_load=True)
+                  length = max(s.PointerToRawData + s.SizeOfRawData for s in nested.sections)
+                  directory = nested.OPTIONAL_HEADER.DATA_DIRECTORY[4]
+                  cert_end = directory.VirtualAddress + directory.Size if directory.Size else 0
+                  length = max(length, cert_end)
+                  if length < 512 or start + length > len(data):
+                      continue
+                  nested.parse_data_directories(directories=[0, 2])
+                  export = getattr(nested, 'DIRECTORY_ENTRY_EXPORT', None)
+                  name = nested.get_string_at_rva(export.struct.Name).decode('ascii', 'replace') if export else None
+                  versions = {}
+                  for group in getattr(nested, 'FileInfo', []):
+                      for entry in group:
+                          for table in getattr(entry, 'StringTable', []):
+                              for label, value in table.entries.items():
+                                  if label in {b'CompanyName', b'OriginalFilename', b'FileDescription', b'FileVersion'}:
+                                      versions[label.decode()] = value.decode('utf-8', 'replace')
+                  result.append({'offset_in_rdata': start, 'file_bytes': length, 'export_name': name, 'version_fields': versions, 'certificate_bytes': directory.Size})
+              except (pefile.PEFormatError, ValueError, AttributeError, IndexError, struct.error):
+                  continue
+          output = json.dumps(result, indent=2, ensure_ascii=True)
+          print(output)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('    ' + output.replace('\n', '\n    ') + '\n')
+          '@ | Set-Content nested.py -Encoding utf8
+          python nested.py $asset
+          if ($LASTEXITCODE -ne 0) { throw 'PE analysis failed' }
+          $revision = Invoke-WebRequest 'https://api.github.com/repos/DKSus17/Suspect/commits/f5bfc5cd' -SkipHttpErrorCheck
+          "Public GitHub API status for Classic build commit f5bfc5cd: $($revision.StatusCode)" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
