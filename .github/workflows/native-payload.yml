@@ -1,0 +1,80 @@
+name: Identify Native payload
+on:
+  push:
+    paths: ['.github/workflows/native-payload.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Inspect release and source without running it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1'
+          Invoke-WebRequest "$url/Suspect-Native-3.1.1.exe" -OutFile native.exe
+          Invoke-WebRequest "$url/Suspect-Native-3.1.1-source.zip" -OutFile source.zip
+          if ((Get-FileHash native.exe).Hash -ne '567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd') { throw 'Wrong release hash' }
+          if ((Get-FileHash source.zip).Hash -ne 'c04f1baecb13b434520edd7b01aa82ce4f87fc7bf548f980b1f8501468d7287f') { throw 'Wrong source hash' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 zstandard==0.23.0
+          @'
+          from pathlib import Path
+          import hashlib, json, os, re, zipfile, zstandard, pefile, zlib, lzma
+
+          def summary(value):
+              print(value)
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as handle:
+                  handle.write('    ' + str(value).replace('\n', '\n    ') + '\n')
+
+          with zipfile.ZipFile('source.zip') as source:
+              for item in source.infolist():
+                  if not item.filename.endswith(('.rs', '.ps1', '.toml', '.py')) or item.file_size > 500000:
+                      continue
+                  lines = source.read(item).decode('utf-8', 'replace').splitlines()
+                  selected = {i for n, line in enumerate(lines) if re.search(r'D3D12Core\.dll|d3d12SDKLayers\.dll|include_bytes!.*(?:d3d12|agility)|embed.*agility|agility.*embed', line, re.I) for i in range(max(0,n-2), min(len(lines),n+3))}
+                  if selected:
+                      summary(item.filename)
+                      for i in sorted(selected)[:65]:
+                          summary(f'{i+1}: {lines[i]}')
+
+          data = Path('native.exe').read_bytes()
+          outer = pefile.PE(data=data, fast_load=True)
+          section = next(s for s in outer.sections if s.Name.startswith(b'.rdata'))
+          payload = section.get_data()
+          signature = [('zstd', bytes.fromhex('28b52ffd')), ('gzip', bytes.fromhex('1f8b08')), ('xz', bytes.fromhex('fd377a585a00'))]
+          for kind, magic in signature:
+              for match in re.finditer(re.escape(magic), payload):
+                  start = match.start()
+                  try:
+                      decoder = (zstandard.ZstdDecompressor(max_window_size=65536).decompressobj() if kind == 'zstd' else zlib.decompressobj(31) if kind == 'gzip' else lzma.LZMADecompressor(memlimit=128*1024**2))
+                      output = bytearray()
+                      end = start
+                      while end < len(payload) and not decoder.eof:
+                          block = payload[end:end+8192]
+                          end += len(block)
+                          output.extend(decoder.decompress(block))
+                          if len(output) > 64*1024**2:
+                              break
+                      if not decoder.eof or len(output) < 100000:
+                          continue
+                      compressed = end - start - len(decoder.unused_data)
+                      info = dict(format=kind, offset=start, compressed=compressed, decoded=len(output), sha256=hashlib.sha256(output).hexdigest(), head=output[:12].hex())
+                      if output.startswith(b'MZ'):
+                          inner = pefile.PE(data=bytes(output))
+                          export = getattr(inner, 'DIRECTORY_ENTRY_EXPORT', None)
+                          if export:
+                              info['name'] = inner.get_string_at_rva(export.struct.Name).decode('ascii','replace')
+                          Path(f'candidate-{start}.dll').write_bytes(output)
+                      summary(json.dumps(info))
+                  except (zstandard.ZstdError, zlib.error, lzma.LZMAError, pefile.PEFormatError, ValueError, AttributeError):
+                      pass
+          '@ | Set-Content inspect.py -Encoding utf8
+          python inspect.py
+          Get-ChildItem candidate-*.dll | ForEach-Object {
+            $sig = Get-AuthenticodeSignature -LiteralPath $_.FullName
+            'Candidate {0}: {1}; signer: {2}' -f $_.Name, $sig.Status, $sig.SignerCertificate.Subject | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          }
