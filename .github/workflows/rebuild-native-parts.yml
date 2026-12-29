@@ -1,0 +1,62 @@
+name: Rebuild Native embedded components
+on:
+  push:
+    paths: ['.github/workflows/rebuild-native-parts.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [dll, maker]
+    steps:
+      - name: Build from verified source archive and compare SHA-256
+        shell: pwsh
+        env:
+          COMPONENT: ${{ matrix.component }}
+          CARGO_INCREMENTAL: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Native-3.1.1-source.zip'
+          Invoke-WebRequest $url -OutFile source.zip
+          if ((Get-FileHash source.zip).Hash -ne 'c04f1baecb13b434520edd7b01aa82ce4f87fc7bf548f980b1f8501468d7287f') { throw 'Wrong source archive hash' }
+          Expand-Archive source.zip source
+          Set-Location source/Suspect-Native-3.1.1-source/native
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64'
+          if (Test-Path (Join-Path $sdk dxc.exe)) {
+            $env:DXC = Join-Path $sdk dxc.exe
+            $env:PATH = "$sdk;$env:PATH"
+          }
+          rustc -vV
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $name = if ($env:COMPONENT -eq 'dll') { 'suspect_native' } else { 'suspect-native-maker' }
+          $found = @(
+            foreach ($package in $metadata.packages) {
+              foreach ($target in $package.targets) {
+                if (($target.name -replace '-', '_') -eq ($name -replace '-', '_')) {
+                  if (($env:COMPONENT -eq 'dll' -and $target.crate_types -contains 'cdylib') -or ($env:COMPONENT -eq 'maker' -and $target.kind -contains 'bin')) {
+                    [PSCustomObject]@{ Package = $package.name; Target = $target.name }
+                  }
+                }
+              }
+            }
+          )
+          if ($found.Count -ne 1) {
+            $metadata.packages | ForEach-Object { $_.targets | Select-Object name,kind,crate_types | ConvertTo-Json -Compress }
+            throw "Expected a single Cargo target for $name; found $($found.Count)"
+          }
+          $selected = $found[0]
+          "Cargo package: $($selected.Package); target: $($selected.Target); profile: release" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          $targetArgs = if ($env:COMPONENT -eq 'dll') { @('--lib') } else { @('--bin', $selected.Target) }
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p $selected.Package @targetArgs
+          $file = if ($env:COMPONENT -eq 'dll') { 'suspect_native.dll' } else { 'suspect-native-maker.exe' }
+          $artifact = Join-Path $metadata.target_directory "x86_64-pc-windows-msvc/release/$file"
+          $expected = if ($env:COMPONENT -eq 'dll') { 'f5a082eb633a17428541319f38c6eb6784ce5ee2ef960337ea8c55aefde20701' } else { '32ecdca99c576acd31de8fc0e0af636411c6cc1539fbf5c3fa9c26f9da415236' }
+          $rebuilt = (Get-FileHash -LiteralPath $artifact).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $artifact).Length
+          @('', "Component: $file", "Recompiled bytes: $size", "Extracted SHA-256: $expected", "Recompiled SHA-256: $rebuilt", "Exact match: $($expected -eq $rebuilt)") | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
