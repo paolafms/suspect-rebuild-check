@@ -16,7 +16,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference=$true
           Invoke-WebRequest 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Native-3.1.1.exe' -OutFile native.exe
           if ((Get-FileHash native.exe).Hash -ne '567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd') { throw 'Wrong release hash' }
-          python -m pip install --disable-pip-version-check pefile==2024.8.26 frida==17.5.1
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 frida==17.5.1 capstone==5.0.5
           @'
           import ctypes, pathlib, time
           dll = ctypes.WinDLL(str(pathlib.Path('suspect_native.dll').resolve()))
@@ -26,7 +26,7 @@ jobs:
           @'
           import hashlib, json, os, sys, threading, zlib
           from pathlib import Path
-          import frida, pefile
+          import capstone, frida, pefile
           p=pefile.PE('native.exe',fast_load=True)
           rdata=next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
           dll=zlib.decompress(rdata[2534258:2534258+9829893],-15)
@@ -68,8 +68,21 @@ jobs:
                   }
                   return argument;
               }
+              let alternate = false;
+              const optionHooks = [0xcad800,0xcaf4a0].map(rva => Interceptor.attach(base.add(rva), {
+                  onEnter(args) {
+                      if (!alternate) return;
+                      this.address = args[1].add(0x12);
+                      this.original = this.address.readU8();
+                      this.address.writeU8(this.original | 0x80);
+                  },
+                  onLeave() {
+                      if (this.address) this.address.writeU8(this.original);
+                  }
+              }));
               for (const [kind, callback] of [['slice',0xcaf4a0],['vec',0xcad800]]) {
-                  for (const values of [[],[17],[17,24,31]]) {
+                  for (const pretty of [false,true]) for (const values of [[],[17],[17,24],[17,24,31]]) {
+                      alternate = pretty;
                       const left=list(values,kind);
                       const right=list(values.map(v=>v+1),kind);
                       const args=reserve(48);
@@ -79,13 +92,14 @@ jobs:
                       args.add(24).writePointer(base.add(callback));
                       args.add(32).writePointer(right);
                       args.add(40).writePointer(base.add(callback));
-                      send({scenario:kind, iconCount:values.length, phase:'start'});
+                      send({scenario:kind, pretty, iconCount:values.length, phase:'start'});
                       try {
                           logger(template,args);
-                          send({scenario:kind, iconCount:values.length, phase:'returned'});
-                      } catch(e) { send({scenario:kind, iconCount:values.length, error:String(e)}); }
+                          send({scenario:kind, pretty, iconCount:values.length, phase:'returned'});
+                      } catch(e) { send({scenario:kind, pretty, iconCount:values.length, error:String(e)}); }
                   }
               }
+              for (const hook of optionHooks) hook.detach();
               return true;
           };
           send({ready:true});
@@ -120,6 +134,13 @@ jobs:
                   try: device.kill(pid)
                   except frida.ProcessNotFoundError: pass
           result={'events':messages,'loader_returned':any('DLL_LOAD_RETURNED' in x for x in output),'loader_output':output,'observed_target_calls':sum('site' in m.get('payload',{}) for m in messages if m.get('type')=='send')}
+          inner=pefile.PE(data=dll)
+          dis=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
+          targets=sorted({int(m['payload']['targetOffset'],16) for m in messages if m.get('type')=='send' and m.get('payload',{}).get('targetModule')=='suspect_native.dll'})
+          result['writer_disassembly']={}
+          for rva in targets:
+              span=next((i.struct.EndAddress-rva for i in inner.DIRECTORY_ENTRY_EXCEPTION if i.struct.BeginAddress==rva),96)
+              result['writer_disassembly'][hex(rva)]=[f'{i.address:x}: {i.mnemonic} {i.op_str}' for i in dis.disasm(inner.get_data(rva,span),rva)]
           print(json.dumps(result,indent=2))
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
               out.write('\n'.join('    '+line for line in json.dumps(result,indent=2).splitlines())+'\n')
