@@ -1,0 +1,187 @@
+name: Suspect WebView2 offline menu and update check
+on:
+  push:
+    paths: ['.github/workflows/suspect-webview-menu-final.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [background_disabled]
+    env:
+      ECS_MODE: ${{ matrix.mode }}
+    timeout-minutes: 8
+    steps:
+      - name: Monitor official executable without game files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile procmon.zip
+          Expand-Archive procmon.zip tools
+          $mon = (Resolve-Path tools/Procmon64.exe).Path
+          if ((Get-AuthenticodeSignature $mon).Status -ne 'Valid') { throw 'Procmon signature invalid' }
+          Invoke-WebRequest https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Launcher.exe -OutFile Suspect-Launcher.exe
+          $exe = (Resolve-Path Suspect-Launcher.exe).Path
+          if ((Get-FileHash $exe).Hash -ne '9c4c07d0c2cb47574168085b9b388922b6c62122b980c21102d109ed7afe662e') { throw 'Unexpected release hash' }
+          $pml = Join-Path $PWD audit.pml
+          $csv = Join-Path $PWD audit.csv
+          auditpol /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable
+          if ($LASTEXITCODE) { throw 'WFP audit configuration failed' }
+          if (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) { throw 'Firewall profile disabled' }
+          Start-Process $mon -ArgumentList "/AcceptEula /Quiet /Minimized /BackingFile $pml"
+          Start-Process $mon -ArgumentList '/WaitForIdle' -Wait
+          $etl = Join-Path $PWD dns.etl
+          logman start SuspectDns -p Microsoft-Windows-DNS-Client 0xFFFFFFFFFFFFFFFF 5 -o $etl -ets
+          if ($LASTEXITCODE) { throw 'DNS tracing did not start' }
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          if ($false) {
+            $edge = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+            New-Item -Path $edge -Force | Out-Null
+            New-ItemProperty -Path $edge -Name ExperimentationAndConfigurationServiceControl -PropertyType DWord -Value 0 -Force | Out-Null
+          }
+          $netlog = Join-Path $env:RUNNER_TEMP suspect-headers.json
+          $flags = "--log-net-log=$netlog --net-log-capture-mode=IncludeSensitive"
+          if ($env:ECS_MODE -eq 'background_disabled') { $flags += ' --disable-background-networking --remote-debugging-port=9333' }
+          New-Item -Path $policy -Force | Out-Null
+          New-ItemProperty -Path $policy -Name 'Suspect-Launcher.exe' -PropertyType String -Value $flags -Force | Out-Null
+          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any
+          try {
+            if (-not (Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore)) { throw 'Outbound block is not active' }
+            $start = Get-Date
+            $info = [Diagnostics.ProcessStartInfo]::new($exe)
+            $info.WorkingDirectory = $PWD.Path
+            $info.UseShellExecute = $false
+            foreach ($key in @($info.Environment.Keys)) {
+              if ($key -notin @('SystemRoot','WINDIR','TEMP','TMP','PATH','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','COMSPEC','SYSTEMDRIVE','PATHEXT')) { $info.Environment.Remove($key) | Out-Null }
+            }
+
+            $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = $flags
+            $proc = [Diagnostics.Process]::Start($info)
+            $ui = $null
+            try {
+              $target = $null
+              for ($attempt = 0; $attempt -lt 20 -and -not $target; $attempt++) {
+                try { $target = @((Invoke-RestMethod http://127.0.0.1:9333/json/list -TimeoutSec 1) | Where-Object { $_.type -eq 'page' -and $_.url -match 'tauri' }) | Select-Object -First 1 } catch { }
+                if (-not $target) { Start-Sleep -Seconds 1 }
+              }
+              if (-not $target) { throw 'Local WebView CDP page unavailable' }
+              $expression = @'
+          (async () => {
+            const wait = async (pred, seconds = 25) => {
+              for(let n=0;n<seconds*10;n++) { if(pred()) return true; await new Promise(r=>setTimeout(r,100)); }
+              return false;
+            };
+            const page = () => document.documentElement.dataset.vsPage;
+            const visited=[];
+            if (!(await wait(()=>page()==='play'))) return {error:'home not ready',page:page()};
+            for(const [name, selector] of [['settings','[data-view=settings]'],['play','.vs-mark'],['versions','#tb-version']]) {
+              if(name==='settings') document.querySelector('.vs-menu')?.click();
+              const button=document.querySelector(selector);
+              if(!button) return {error:'navigation control missing',name,visited};
+              button.click();
+              if(!(await wait(()=>page()===name,8))) return {error:'page did not open',name,page:page(),visited};
+              visited.push(name);
+            }
+            const button=()=>document.querySelector('#vu-check');
+            if(!(await wait(()=>button()&&!button().disabled))) return {visited,error:'update button unavailable'};
+            button().click();
+            const began = Boolean(button()?.disabled);
+            const ended = await wait(()=>button()&&!button().disabled);
+            const notice = document.body.innerText.split('\n').map(t=>t.trim()).filter(t=>/offline|connection|connect|internet|rede|update check/i.test(t)).slice(-15);
+            return {visited,began,ended,notice};
+          })()
+          '@
+              $socket = [Net.WebSockets.ClientWebSocket]::new()
+              $cancel = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(100))
+              try {
+                $socket.ConnectAsync([uri]([string]$target.webSocketDebuggerUrl),$cancel.Token).GetAwaiter().GetResult()
+                $msg = @{id=71;method='Runtime.evaluate';params=@{expression=$expression;awaitPromise=$true;returnByValue=$true}} | ConvertTo-Json -Compress
+                $bytes = [Text.Encoding]::UTF8.GetBytes($msg)
+                $socket.SendAsync([ArraySegment[byte]]::new($bytes),[Net.WebSockets.WebSocketMessageType]::Text,$true,$cancel.Token).GetAwaiter().GetResult()
+                do {
+                  $stream = [IO.MemoryStream]::new()
+                  do {
+                    $buf = [byte[]]::new(65536)
+                    $part = $socket.ReceiveAsync([ArraySegment[byte]]::new($buf),$cancel.Token).GetAwaiter().GetResult()
+                    if ($part.MessageType -eq 'Close') { throw 'Local debugger closed' }
+                    $stream.Write($buf,0,$part.Count)
+                  } until ($part.EndOfMessage)
+                  $reply = [Text.Encoding]::UTF8.GetString($stream.ToArray()) | ConvertFrom-Json
+                  $stream.Dispose()
+                } until ($reply.id -eq 71)
+                $ui = if ($reply.error) { @{error=$reply.error.message; code=$reply.error.code} } elseif ($reply.result.exceptionDetails) { @{error=$reply.result.exceptionDetails.text; detail=$reply.result.result.description} } elseif ($null -eq $reply.result.result.value) { @{result=$reply.result.result} } else { $reply.result.result.value }
+              } finally { $socket.Dispose(); $cancel.Dispose() }
+            } catch { $ui = @{error=$_.Exception.Message} }
+            $flagSeen = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object CommandLine -like '*suspect-headers.json*').Count
+            $proc.Refresh()
+            $windowOpened = $proc.MainWindowHandle -ne [IntPtr]::Zero
+            $proc.CloseMainWindow() | Out-Null
+            Start-Sleep -Seconds 4
+            $proc.Refresh()
+            $exited = $proc.HasExited
+            $exitCode = if ($exited) { $proc.ExitCode } else { $null }
+            Start-Process $mon -ArgumentList '/Terminate' -Wait
+            Start-Process $mon -ArgumentList "/AcceptEula /Quiet /OpenLog $pml /SaveAs $csv" -Wait
+            $ids = [Collections.Generic.HashSet[int]]::new()
+            $ids.Add($proc.Id) | Out-Null
+            $rows = Import-Csv $csv
+            do {
+              $count = $ids.Count
+              foreach ($row in $rows) {
+                if ($row.Operation -eq 'Process Create' -and $ids.Contains([int]$row.PID) -and $row.Detail -match '^PID: (\d+)') { $ids.Add([int]$Matches[1]) | Out-Null }
+              }
+            } while ($ids.Count -gt $count)
+            foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            $end = Get-Date
+          } finally {
+            logman stop SuspectDns -ets
+            if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
+            Remove-NetFirewallRule -Name $rule.Name
+          }
+          $events = @($rows | Where-Object { $ids.Contains([int]$_.PID) })
+          if (-not $events.Count) { throw 'No target events captured' }
+          $blocked = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=5157; StartTime=$start; EndTime=$end} -ErrorAction SilentlyContinue | ForEach-Object {
+            $fields = @{}
+            foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) { $fields[$field.Name] = $field.'#text' }
+            if ($fields.ProcessID -match '^\d+$' -and $ids.Contains([int]$fields.ProcessID)) {
+              [pscustomobject]@{ pid=$fields.ProcessID; address=$fields.DestAddress; port=$fields.DestPort; protocol=$fields.Protocol }
+            }
+          })
+          $dns = @(Get-WinEvent -Path $etl -Oldest -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($ids.Contains([int]$_.ProcessId)) {
+              $d = @{}
+              foreach ($f in ([xml]$_.ToXml()).Event.EventData.Data) { if ($f.Name -match 'QueryName|QueryType|QueryStatus|HostName') { $d[$f.Name] = $f.'#text' } }
+              if ($d.Count) { [pscustomobject]@{ pid=$_.ProcessId; event=$_.Id; data=$d } }
+            }
+          })
+          $webview = @()
+          if (Test-Path $netlog) {
+            $line = Get-Content $netlog -Raw
+            $webview = @([regex]::Matches($line, '"(?:url|host|hostname|host_and_port|origin|group_id)"\s*:\s*"([^"]+)"') | ForEach-Object {
+              $value = $_.Groups[1].Value
+              if ($value -match '^(?:(?:https?|wss?)://)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?::\d+)?(?:/|$)') { $Matches[1].ToLowerInvariant() }
+            } | Sort-Object -Unique)
+          }
+          $ecs = @()
+          if (Test-Path $netlog) {
+            $ecs = @(Get-Content $netlog | Where-Object { $_ -match 'config\.edge\.skype\.com' } | ForEach-Object {
+              try { $obj = $_.TrimEnd(',') | ConvertFrom-Json -ErrorAction Stop } catch { return }
+              $p = $obj.params
+              $headerNames = @($p.headers | ForEach-Object { if ($_ -match '^([a-zA-Z0-9-]+):') { $Matches[1] } })
+              $keys = @()
+              if ($p.url -and $p.url -match '^https://config\.edge\.skype\.com/') { $keys = @(([uri]$p.url).Query.TrimStart('?').Split('&') | ForEach-Object { ($_ -split '=',2)[0] }) }
+              [pscustomobject]@{ type=$obj.type; source=$obj.source.id; method=$p.method; headerNames=$headerNames; queryKeys=$keys; hasUpload=($null -ne $p.upload_id) }
+            })
+          }
+          $result = [ordered]@{
+            exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
+            operations=@($events | Group-Object Operation | Sort-Object Count -Descending | Select-Object Name,Count)
+            ui=$ui; mode=$env:ECS_MODE; windowOpened=$windowOpened; flagsSeen=$flagSeen; ecs=$ecs; webviewNetlogExists=(Test-Path $netlog); webviewHosts=$webview; dns=$dns; blockedConnections=$blocked
+            noteworthy=@($events | Where-Object { $_.Operation -match 'Write|SetValue|Process |TCP|UDP|Rename|Delete' } | Select-Object -First 6 'Process Name',Operation,Path,Result)
+          }
+          $json = $result | ConvertTo-Json -Depth 6
+          $json
+          ('~~~json' + [Environment]::NewLine + $json + [Environment]::NewLine + '~~~') | Add-Content $env:GITHUB_STEP_SUMMARY
