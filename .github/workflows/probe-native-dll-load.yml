@@ -1,0 +1,79 @@
+name: Probe Native DLL startup under debugger
+on:
+  push:
+    paths: ['.github/workflows/probe-native-dll-load.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Observe published DLL initialization in a disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          Invoke-WebRequest 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Native-3.1.1.exe' -OutFile native.exe
+          if ((Get-FileHash native.exe).Hash -ne '567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd') { throw 'Wrong release hash' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 frida==17.5.1
+          @'
+          import ctypes, pathlib, time
+          dll = ctypes.WinDLL(str(pathlib.Path('suspect_native.dll').resolve()))
+          print('DLL_LOAD_RETURNED', flush=True)
+          time.sleep(2)
+          '@ | Set-Content loader.py -Encoding utf8
+          @'
+          import hashlib, json, os, sys, threading, zlib
+          from pathlib import Path
+          import frida, pefile
+          p=pefile.PE('native.exe',fast_load=True)
+          rdata=next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+          dll=zlib.decompress(rdata[2534258:2534258+9829893],-15)
+          assert hashlib.sha256(dll).hexdigest()=='f5a082eb633a17428541319f38c6eb6784ce5ee2ef960337ea8c55aefde20701'
+          Path('suspect_native.dll').write_bytes(dll)
+          js=r'''
+          const sites = [[0xcad82f,'rax'],[0xcad87a,'r14'],[0xcad8f3,'rax'],[0xcad91f,'rax'],[0xcad98c,'rax'],[0xcad9ff,'rax'],[0xcaf4ce,'rax'],[0xcaf519,'r14'],[0xcaf592,'rax'],[0xcaf5be,'rax'],[0xcaf62c,'rax'],[0xcaf69f,'rax']];
+          Process.attachModuleObserver({onAdded(m) {
+              if (m.name.toLowerCase() !== 'suspect_native.dll') return;
+              for (const [offset, reg] of sites) {
+                  Interceptor.attach(m.base.add(offset), function () {
+                      try {
+                          const destination = this.context[reg].add(24).readPointer();
+                          const target = Process.findModuleByAddress(destination);
+                          send({site: offset.toString(16), targetModule: target ? target.name : null, targetOffset: target ? destination.sub(target.base).toString() : null});
+                      } catch (e) { send({site: offset.toString(16), readError: String(e)}); }
+                  });
+              }
+              send({moduleObserved: m.name, installedBreakpoints: sites.length});
+          }});
+          send({ready:true});
+          '''
+          env_names=('SystemRoot','SystemDrive','WINDIR','TEMP','TMP','PATH','COMSPEC','PATHEXT','USERPROFILE','LOCALAPPDATA')
+          child_env={k:os.environ[k] for k in env_names if k in os.environ}
+          device=frida.get_local_device()
+          messages=[]
+          output=[]
+          stopped=threading.Event()
+          pid=device.spawn([sys.executable,'-I','-S',str(Path('loader.py').resolve())],env=child_env,stdio='pipe')
+          try:
+              device.on('output',lambda child,fd,data: output.append(data.decode('utf-8','replace')) if child==pid else None)
+              session=device.attach(pid)
+              session.on('detached',lambda *args: stopped.set())
+              script=session.create_script(js)
+              script.on('message',lambda message,_: messages.append(message))
+              script.load()
+              device.resume(pid)
+              stopped.wait(15)
+          finally:
+              if not stopped.is_set():
+                  try: device.kill(pid)
+                  except frida.ProcessNotFoundError: pass
+          result={'events':messages,'loader_returned':any('DLL_LOAD_RETURNED' in x for x in output),'loader_output':output,'observed_target_calls':sum('site' in m.get('payload',{}) for m in messages if m.get('type')=='send')}
+          print(json.dumps(result,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+              out.write('\n'.join('    '+line for line in json.dumps(result,indent=2).splitlines())+'\n')
+          '@ | Set-Content probe.py -Encoding utf8
+          $python = (Get-Command python.exe).Source
+          $rule = New-NetFirewallRule -DisplayName 'Suspect isolated loader outbound block' -Direction Outbound -Program $python -Action Block
+          try { & $python probe.py } finally { Remove-NetFirewallRule -Name $rule.Name }
