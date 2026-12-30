@@ -1,0 +1,107 @@
+name: Compare Native 3.1.1 and 3.2.0 startup offline
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-startup-comparison.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['3.1.1','3.2.0']
+    env:
+      SUSPECT_TEST_VERSION: ${{ matrix.version }}
+    timeout-minutes: 8
+    steps:
+      - name: Monitor official executable without game files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile procmon.zip
+          Expand-Archive procmon.zip tools
+          $mon = (Resolve-Path tools/Procmon64.exe).Path
+          if ((Get-AuthenticodeSignature $mon).Status -ne 'Valid') { throw 'Procmon signature invalid' }
+          $version = $env:SUSPECT_TEST_VERSION
+          $hash = @{
+            '3.1.1'='567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd'
+            '3.2.0'='3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'
+          }[$version]
+          Invoke-WebRequest "https://github.com/DKSus17/Suspect/releases/download/v$version/Suspect-Native-$version.exe" -OutFile suspect-native.exe
+          $exe = (Resolve-Path suspect-native.exe).Path
+          if ((Get-FileHash $exe).Hash -ne $hash) { throw 'Unexpected release hash' }
+          $pml = Join-Path $PWD audit.pml
+          $csv = Join-Path $PWD audit.csv
+          auditpol /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable
+          if ($LASTEXITCODE) { throw 'WFP audit configuration failed' }
+          if (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) { throw 'Firewall profile disabled' }
+          Start-Process $mon -ArgumentList "/AcceptEula /Quiet /Minimized /BackingFile $pml"
+          Start-Process $mon -ArgumentList '/WaitForIdle' -Wait
+          $etl = Join-Path $PWD dns.etl
+          logman start NativeDns -p Microsoft-Windows-DNS-Client 0xFFFFFFFFFFFFFFFF 5 -o $etl -ets
+          if ($LASTEXITCODE) { throw 'DNS trace failed to start' }
+          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any
+          try {
+            if (-not (Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore)) { throw 'Outbound block is not active' }
+            $start = Get-Date
+            $info = [Diagnostics.ProcessStartInfo]::new($exe)
+            $info.WorkingDirectory = $PWD.Path
+            $info.UseShellExecute = $false
+            foreach ($key in @($info.Environment.Keys)) {
+              if ($key -notin @('SystemRoot','WINDIR','TEMP','TMP','PATH','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','COMSPEC','SYSTEMDRIVE','PATHEXT')) { $info.Environment.Remove($key) | Out-Null }
+            }
+            $info.RedirectStandardError = $true
+            $info.RedirectStandardOutput = $true
+            $proc = [Diagnostics.Process]::Start($info)
+            $stderr = $proc.StandardError.ReadToEndAsync()
+            $stdout = $proc.StandardOutput.ReadToEndAsync()
+            Start-Sleep -Seconds 15
+            $proc.Refresh()
+            $exited = $proc.HasExited
+            $exitCode = if ($exited) { $proc.ExitCode } else { $null }
+            Start-Process $mon -ArgumentList '/Terminate' -Wait
+            Start-Process $mon -ArgumentList "/AcceptEula /Quiet /OpenLog $pml /SaveAs $csv" -Wait
+            $ids = [Collections.Generic.HashSet[int]]::new()
+            $ids.Add($proc.Id) | Out-Null
+            $rows = Import-Csv $csv
+            do {
+              $count = $ids.Count
+              foreach ($row in $rows) {
+                if ($row.Operation -eq 'Process Create' -and $ids.Contains([int]$row.PID) -and $row.Detail -match '^PID: (\d+)') { $ids.Add([int]$Matches[1]) | Out-Null }
+              }
+            } while ($ids.Count -gt $count)
+            foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            $end = Get-Date
+          } finally {
+            logman stop NativeDns -ets
+            if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
+            Remove-NetFirewallRule -Name $rule.Name
+          }
+          $events = @($rows | Where-Object { $ids.Contains([int]$_.PID) })
+          if (-not $events.Count) { throw 'No target events captured' }
+          $blocked = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=5157; StartTime=$start; EndTime=$end} -ErrorAction SilentlyContinue | ForEach-Object {
+            $fields = @{}
+            foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) { $fields[$field.Name] = $field.'#text' }
+            if ($fields.ProcessID -match '^\d+$' -and $ids.Contains([int]$fields.ProcessID)) {
+              [pscustomobject]@{ pid=$fields.ProcessID; address=$fields.DestAddress; port=$fields.DestPort; protocol=$fields.Protocol }
+            }
+          })
+          $dns = @(Get-WinEvent -Path $etl -Oldest -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($ids.Contains([int]$_.ProcessId)) {
+              foreach ($f in ([xml]$_.ToXml()).Event.EventData.Data) { if ($f.Name -eq 'QueryName') { $f.'#text' } }
+            }
+          } | Sort-Object -Unique)
+          $paths = @($events | Where-Object { $_.Operation -in @('CreateFile','ReadFile','RegOpenKey','RegQueryValue','Load Image') } | ForEach-Object {
+            $_.Operation + ' ' + ($_.Path -replace [regex]::Escape($PWD.Path), '<work>')
+          } | Sort-Object -Unique)
+          $result = [ordered]@{
+            version=$version; sha256=$hash; stderr=if ($stderr.IsCompletedSuccessfully) { $stderr.Result }; stdout=if ($stdout.IsCompletedSuccessfully) { $stdout.Result };
+            exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
+            operations=@($events | Group-Object Operation | Sort-Object Count -Descending | Select-Object Name,Count)
+            dns=$dns; blockedConnections=$blocked; paths=$paths
+            noteworthy=@($events | Where-Object { $_.Operation -match 'Write|SetValue|Process |TCP|UDP|Rename|Delete' } | Select-Object -First 45 'Process Name',Operation,Path,Result)
+          }
+          $json = $result | ConvertTo-Json -Depth 6
+          $json
+          ('~~~json' + [Environment]::NewLine + $json + [Environment]::NewLine + '~~~') | Add-Content $env:GITHUB_STEP_SUMMARY
