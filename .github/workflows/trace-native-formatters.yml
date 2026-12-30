@@ -126,7 +126,27 @@ jobs:
                       calls_context=[]
                       for idx,ins in enumerate(root_ins):
                           if ins.group(cs.CS_GRP_CALL) and ins.operands and ins.operands[0].type!=X86_OP_IMM:
-                              calls_context.append({'site':hex(ins.address),'context':listing[max(0,idx-13):idx+2]})
+                              fragment=None
+                              width=None
+                              for prior in reversed(root_ins[max(0,idx-8):idx]):
+                                  operands=prior.operands
+                                  if len(operands)!=2 or operands[0].type!=X86_OP_REG:
+                                      continue
+                                  reg=prior.reg_name(operands[0].reg)
+                                  if reg in ('r8','r8d') and prior.mnemonic=='mov' and operands[1].type==X86_OP_IMM and width is None:
+                                      width=operands[1].imm
+                                  if reg=='rdx':
+                                      if prior.mnemonic=='lea' and operands[1].type==X86_OP_MEM and operands[1].mem.base==X86_REG_RIP:
+                                          fragment=prior.address+prior.size+operands[1].mem.disp
+                                      break
+                              if width is None:
+                                  for prior in reversed(root_ins[max(0,idx-7):idx]):
+                                      operands=prior.operands
+                                      if len(operands)==2 and operands[0].type==X86_OP_REG and prior.reg_name(operands[0].reg) in ('r8','r8d') and prior.mnemonic=='mov' and operands[1].type==X86_OP_IMM:
+                                          width=operands[1].imm
+                                          break
+                              literal=pe.get_data(fragment,width).decode('ascii','backslashreplace') if fragment is not None and width in (1,2) else None
+                              calls_context.append({'site':hex(ins.address),'argument_width':width,'literal':literal,'context':listing[max(0,idx-17):idx+2]})
                       references=[]
                       func=struct.pack('<Q',base+root)
                       for section in pe.sections:
