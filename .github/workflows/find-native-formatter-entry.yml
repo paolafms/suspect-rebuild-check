@@ -210,6 +210,24 @@ jobs:
                                       near=insns[max(0,k-16):k+21]
                                       constructed.append({'site':hex(addr),'target':hex(target),'unwind_owner':hex(owner),'context':[f'{x.address:x}: {x.mnemonic} {x.op_str}' for x in near]})
                                       break
+                      for item in constructed:
+                          nearby=[]
+                          for line in item.get('context',[]):
+                              split=line.split(':',1)
+                              address=int(split[0],16)
+                              ins=next(md.disasm(pe.get_data(address,15),address),None)
+                              if ins is None:
+                                  continue
+                              for op in ins.operands:
+                                  if op.type!=X86_OP_MEM or op.mem.base!=X86_REG_RIP:
+                                      continue
+                                  location=ins.address+ins.size+op.mem.disp
+                                  if not 0<location<pe.OPTIONAL_HEADER.SizeOfImage or executable(location):
+                                      continue
+                                  strings=[s.decode('ascii') for s in re.findall(rb'[ -~]{6,}',pe.get_data(location,144))]
+                                  if strings:
+                                      nearby.append({'site':hex(ins.address),'rva':hex(location),'strings':strings[:5]})
+                          item['nearby_data_strings']=nearby
                       report.append({'pointer_root':hex(root),'constructed':constructed})
                       report.append({'format_root':hex(root),'indirect_call_context':calls_context,'data_slots_referencing_function':references,'direct_callsites':callsites})
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
