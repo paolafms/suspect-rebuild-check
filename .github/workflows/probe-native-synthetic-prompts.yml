@@ -36,7 +36,7 @@ jobs:
           const sites = [[0xcad82f,'rax'],[0xcad87a,'r14'],[0xcad8f3,'rax'],[0xcad91f,'rax'],[0xcad98c,'rax'],[0xcad9ff,'rax'],[0xcaf4ce,'rax'],[0xcaf519,'r14'],[0xcaf592,'rax'],[0xcaf5be,'rax'],[0xcaf62c,'rax'],[0xcaf69f,'rax']];
           Process.attachModuleObserver({onAdded(m) {
               if (m.name.toLowerCase() !== 'suspect_native.dll') return;
-              for (const [offset, reg] of sites) {
+              for (const [offset, reg] of (TRACE_CALLS ? sites : [])) {
                   Interceptor.attach(m.base.add(offset), function () {
                       try {
                           const destination = this.context[reg].add(24).readPointer();
@@ -45,7 +45,7 @@ jobs:
                       } catch (e) { send({site: offset.toString(16), readError: String(e)}); }
                   });
               }
-              send({moduleObserved: m.name, installedBreakpoints: sites.length});
+              send({moduleObserved: m.name, installedBreakpoints: TRACE_CALLS ? sites.length : 0});
           }});
           rpc.exports.run = function () {
               const module = Process.getModuleByName('suspect_native.dll');
@@ -121,7 +121,7 @@ jobs:
               device.on('output',on_output)
               session=device.attach(pid)
               session.on('detached',lambda *args: stopped.set())
-              script=session.create_script(js)
+              script=session.create_script("const TRACE_CALLS = " + json.dumps(sys.argv[1] == "on") + ";\n" + js)
               script.on('message',lambda message,_: messages.append(message))
               script.load()
               device.resume(pid)
@@ -133,7 +133,7 @@ jobs:
               if not stopped.is_set():
                   try: device.kill(pid)
                   except frida.ProcessNotFoundError: pass
-          result={'events':messages,'loader_returned':any('DLL_LOAD_RETURNED' in x for x in output),'loader_output':output,'observed_target_calls':sum('site' in m.get('payload',{}) for m in messages if m.get('type')=='send')}
+          result={'tracing':sys.argv[1], 'events':messages,'loader_returned':any('DLL_LOAD_RETURNED' in x for x in output),'loader_output':output,'observed_target_calls':sum('site' in m.get('payload',{}) for m in messages if m.get('type')=='send')}
           inner=pefile.PE(data=dll)
           dis=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
           targets=sorted({int(m['payload']['targetOffset'],16) for m in messages if m.get('type')=='send' and m.get('payload',{}).get('targetModule')=='suspect_native.dll'})
@@ -147,4 +147,6 @@ jobs:
           '@ | Set-Content probe.py -Encoding utf8
           $python = (Get-Command python.exe).Source
           $rule = New-NetFirewallRule -DisplayName 'Suspect isolated loader outbound block' -Direction Outbound -Program $python -Action Block
-          try { & $python probe.py } finally { Remove-NetFirewallRule -Name $rule.Name }
+          try { & $python probe.py off
+            & $python probe.py on
+          } finally { Remove-NetFirewallRule -Name $rule.Name }
