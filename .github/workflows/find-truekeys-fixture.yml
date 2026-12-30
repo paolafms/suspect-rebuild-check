@@ -23,6 +23,9 @@ jobs:
                   if not name.endswith('.rs') or '/truekeys/' not in name:
                       continue
                   lines=archive.read(name).decode('utf-8','replace').splitlines()
+                  if name.endswith('/log.rs'):
+                      out.append(name)
+                      out.extend(lines[:180])
                   hits=[i for i,line in enumerate(lines) if any(t in line for t in terms)]
                   if not hits:
                       continue
