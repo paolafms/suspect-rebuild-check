@@ -1,0 +1,218 @@
+name: Find Native formatter entry paths
+on:
+  push:
+    paths: ['.github/workflows/find-native-formatter-entry.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: windows-2025
+    timeout-minutes: 6
+    steps:
+      - name: Trace calls by disassembly without loading any suspect binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Invoke-WebRequest 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Native-3.1.1.exe' -OutFile native.exe
+          if ((Get-FileHash native.exe).Hash -ne '567266d51c7840f20e7dafb0093efcb6652e431d76184525f90258ef6a2e53bd') { throw 'Wrong release hash' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          import bisect, collections, hashlib, json, os, re, struct, zlib
+          import capstone as cs
+          import pefile
+          from capstone.x86 import X86_OP_REG, X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
+
+          outer=pefile.PE('native.exe',fast_load=True)
+          blob=next(s.get_data() for s in outer.sections if s.Name.startswith(b'.rdata'))
+          specs=[('dll',2534258,9829893,'f5a082eb633a17428541319f38c6eb6784ce5ee2ef960337ea8c55aefde20701',[(0x68ab10,854),(0xcad800,521),(0xcaf4a0,521),(0x2a5880,347),(0xd34b74,72),(0xcae320,23)]),('maker',12364215,118499,'32ecdca99c576acd31de8fc0e0af636411c6cc1539fbf5c3fa9c26f9da415236',[(0x354d0,156)])]
+          md=cs.Cs(cs.CS_ARCH_X86,cs.CS_MODE_64)
+          md.detail=True
+          report=[]
+          for name,offset,size,expected,roots in specs:
+              data=zlib.decompress(blob[offset:offset+size],-15)
+              if hashlib.sha256(data).hexdigest()!=expected:
+                  raise ValueError('Wrong embedded hash')
+              pe=pefile.PE(data=data)
+              base=pe.OPTIONAL_HEADER.ImageBase
+              imports={item.address-base: f'{dll.dll.decode()}!{item.name.decode() if item.name else item.ordinal}' for table in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT') for dll in getattr(pe,table,[]) for item in dll.imports}
+              ranges={i.struct.BeginAddress:i.struct.EndAddress for i in getattr(pe,'DIRECTORY_ENTRY_EXCEPTION',[])}
+              text=[(s.VirtualAddress,s.VirtualAddress+s.Misc_VirtualSize) for s in pe.sections if s.Characteristics&0x20000000]
+              starts=sorted(ranges)
+              def executable(rva):
+                  return any(lo<=rva<hi for lo,hi in text)
+              def pointer(slot):
+                  if slot in imports:
+                      return imports[slot]
+                  raw=pe.get_data(slot,8)
+                  if len(raw)==8:
+                      value=struct.unpack('<Q',raw)[0]-base
+                      if executable(value):
+                          return value
+                  return None
+              def decode(start,end):
+                  if end is None:
+                      ix=bisect.bisect_right(starts,start)
+                      end=min(start+96,starts[ix] if ix<len(starts) else start+96)
+                  if not 0<end-start<=200000:
+                      return [],[],[],[],[]
+                  calls, unresolved, refs, listing, external = [],[],set(),[],set()
+                  regs={}
+                  for ins in md.disasm(pe.get_data(start,end-start),start):
+                      ops=ins.operands
+                      listing.append(f'{ins.address:x}: {ins.mnemonic} {ins.op_str}'.rstrip())
+                      for op in ops:
+                          if op.type==X86_OP_MEM and op.mem.base==X86_REG_RIP:
+                              rva=ins.address+ins.size+op.mem.disp
+                              if rva>=0 and not executable(rva) and rva not in imports:
+                                  raw=pe.get_data(rva,150).split(bytes([0]),1)[0]
+                                  if 7<=len(raw)<150 and re.fullmatch(rb'[ -~]+',raw):
+                                      refs.add(raw.decode())
+                      branch=ins.group(cs.CS_GRP_CALL) or ins.mnemonic=='jmp'
+                      if branch and ops:
+                          op=ops[0]
+                          dest=None
+                          kind='direct'
+                          if op.type==X86_OP_IMM:
+                              dest=op.imm
+                          else:
+                              kind='indirect'
+                              if op.type==X86_OP_MEM and op.mem.base==X86_REG_RIP:
+                                  dest=pointer(ins.address+ins.size+op.mem.disp)
+                              elif op.type==X86_OP_REG:
+                                  dest=regs.get(op.reg)
+                          if isinstance(dest,str):
+                              external.add(dest)
+                          elif isinstance(dest,int) and executable(dest):
+                              if not start<=dest<end:
+                                  calls.append((dest,kind))
+                          elif kind=='indirect':
+                              unresolved.append(f'{ins.address:x}: {ins.mnemonic} {ins.op_str}')
+                      if ins.group(cs.CS_GRP_CALL) or ins.group(cs.CS_GRP_JUMP):
+                          regs.clear()
+                      else:
+                          _,written=ins.regs_access()
+                          for register in written:
+                              regs.pop(register,None)
+                          if len(ops)==2 and ops[0].type==X86_OP_REG and ins.mnemonic in ('lea','mov') and ops[1].type==X86_OP_MEM and ops[1].mem.base==X86_REG_RIP:
+                              slot=ins.address+ins.size+ops[1].mem.disp
+                              regs[ops[0].reg]=slot if ins.mnemonic=='lea' else pointer(slot)
+                      if start not in ranges and ins.mnemonic in ('jmp','ret','int3'):
+                          break
+                  return calls, unresolved, sorted(refs), listing, sorted(external)
+              for root,length in roots:
+                  if root not in (0xcad800,0xcaf4a0):
+                      continue
+                  assert ranges.get(root)==root+length, (name,hex(root))
+                  direct, unresolved, refs, listing, external=decode(root,root+length)
+                  queue=collections.deque((dest,1) for dest,_ in direct)
+                  seen={root}
+                  edges=[]
+                  while queue and len(seen)<160:
+                      dest,depth=queue.popleft()
+                      if dest in seen:
+                          continue
+                      seen.add(dest)
+                      nxt, unknown, strings, lines, apis=decode(dest,ranges.get(dest))
+                      edges.append({'rva':hex(dest),'depth':depth,'imports':apis,'unresolved':unknown,'strings':strings,'targets':[(hex(k),t) for k,t in nxt]})
+                      if depth<3:
+                          queue.extend((k,depth+1) for k,_ in nxt)
+                  row={'binary':name,'root':hex(root),'bytes':length,'root_targets':[(hex(k),t) for k,t in direct],'root_imports':external,'root_unresolved':unresolved,'root_strings':refs,'reached':len(edges),'candidate_reachable_imports':sorted({i for row in edges for i in row['imports']}),'unresolved_in_reached':sum(len(row['unresolved']) for row in edges),'cap_hit':bool(queue)}
+                  print(json.dumps({'root':row,'disassembly':listing,'walk':edges},ensure_ascii=True))
+                  report.append(row)
+                  if root in (0xcad800,0xcaf4a0):
+                      root_ins=list(md.disasm(pe.get_data(root,length),root))
+                      calls_context=[]
+                      for idx,ins in enumerate(root_ins):
+                          if ins.group(cs.CS_GRP_CALL) and ins.operands and ins.operands[0].type!=X86_OP_IMM:
+                              fragment=None
+                              width=None
+                              for prior in reversed(root_ins[max(0,idx-8):idx]):
+                                  operands=prior.operands
+                                  if len(operands)!=2 or operands[0].type!=X86_OP_REG:
+                                      continue
+                                  reg=prior.reg_name(operands[0].reg)
+                                  if reg in ('r8','r8d') and prior.mnemonic=='mov' and operands[1].type==X86_OP_IMM and width is None:
+                                      width=operands[1].imm
+                                  if reg=='rdx':
+                                      if prior.mnemonic=='lea' and operands[1].type==X86_OP_MEM and operands[1].mem.base==X86_REG_RIP:
+                                          fragment=prior.address+prior.size+operands[1].mem.disp
+                                      break
+                              if width is None:
+                                  for prior in reversed(root_ins[max(0,idx-7):idx]):
+                                      operands=prior.operands
+                                      if len(operands)==2 and operands[0].type==X86_OP_REG and prior.reg_name(operands[0].reg) in ('r8','r8d') and prior.mnemonic=='mov' and operands[1].type==X86_OP_IMM:
+                                          width=operands[1].imm
+                                          break
+                              literal=pe.get_data(fragment,width).decode('ascii','backslashreplace') if fragment is not None and width in (1,2) else None
+                              calls_context.append({'site':hex(ins.address),'argument_width':width,'literal':literal,'context':listing[max(0,idx-17):idx+2]})
+                      references=[]
+                      func=struct.pack('<Q',base+root)
+                      for section in pe.sections:
+                          if section.Characteristics & 0x20000000:
+                              continue
+                          raw=section.get_data()
+                          for hit in re.finditer(re.escape(func),raw):
+                              addr=section.VirtualAddress+hit.start()
+                              neighborhood=[]
+                              for shift in range(-24,25,8):
+                                  slot=addr+shift
+                                  small=pe.get_data(slot,8)
+                                  if len(small)==8:
+                                      val=struct.unpack('<Q',small)[0]
+                                      neighborhood.append([hex(slot),hex(val-base) if base<=val<base+pe.OPTIONAL_HEADER.SizeOfImage else hex(val)])
+                              references.append({'slot':hex(addr),'nearby':neighborhood})
+                      callsites=[]
+                      for section in pe.sections:
+                          if not section.Characteristics & 0x20000000:
+                              continue
+                          raw=section.get_data()
+                          for hit in re.finditer(b'[\xe8\xe9]',raw):
+                              pos=hit.start()
+                              if pos+5>len(raw):
+                                  continue
+                              addr=section.VirtualAddress+pos
+                              if addr+5+struct.unpack_from('<i',raw,pos+1)[0]!=root:
+                                  continue
+                              index=bisect.bisect_right(starts,addr)-1
+                              if index<0 or addr>=ranges[starts[index]]:
+                                  continue
+                              owner=starts[index]
+                              instructions=list(md.disasm(pe.get_data(owner,ranges[owner]-owner),owner))
+                              for k,item in enumerate(instructions):
+                                  if item.address==addr:
+                                      callsites.append({'owner':hex(owner),'site':hex(addr),'context':[f'{x.address:x}: {x.mnemonic} {x.op_str}' for x in instructions[max(0,k-14):k+2]]})
+                                      break
+                      constructed=[]
+                      for section in pe.sections:
+                          if not section.Characteristics & 0x20000000:
+                              continue
+                          raw=section.get_data()
+                          for hit in re.finditer(rb'[\x48-\x4f]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]',raw):
+                              pos=hit.start()
+                              if pos+7>len(raw):
+                                  continue
+                              addr=section.VirtualAddress+pos
+                              target=addr+7+struct.unpack_from('<i',raw,pos+3)[0]
+                              if not root<=target<root+12:
+                                  continue
+                              owner_idx=bisect.bisect_right(starts,addr)-1
+                              if owner_idx<0:
+                                  continue
+                              owner=starts[owner_idx]
+                              if not owner<=addr<ranges[owner]:
+                                  constructed.append({'site':hex(addr),'target':hex(target),'unwind_owner':None})
+                                  continue
+                              insns=list(md.disasm(pe.get_data(owner,ranges[owner]-owner),owner))
+                              for k,item in enumerate(insns):
+                                  if item.address==addr:
+                                      near=insns[max(0,k-16):k+21]
+                                      constructed.append({'site':hex(addr),'target':hex(target),'unwind_owner':hex(owner),'context':[f'{x.address:x}: {x.mnemonic} {x.op_str}' for x in near]})
+                                      break
+                      report.append({'pointer_root':hex(root),'constructed':constructed})
+                      report.append({'format_root':hex(root),'indirect_call_context':calls_context,'data_slots_referencing_function':references,'direct_callsites':callsites})
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
+              out.write('\n'.join('    '+line for line in json.dumps(report,indent=2).splitlines())+'\n')
+          '@ | Set-Content trace.py -Encoding utf8
+          python trace.py
