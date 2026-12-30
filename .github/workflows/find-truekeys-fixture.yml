@@ -1,0 +1,42 @@
+name: Identify TrueKeys formatter test paths
+on:
+  push:
+    paths: ['.github/workflows/find-truekeys-fixture.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  inspect:
+    runs-on: windows-2025
+    steps:
+      - name: Find the exact format strings in the verified source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          Invoke-WebRequest 'https://github.com/DKSus17/Suspect/releases/download/v3.1.1/Suspect-Native-3.1.1-source.zip' -OutFile source.zip
+          if ((Get-FileHash source.zip).Hash -ne 'c04f1baecb13b434520edd7b01aa82ce4f87fc7bf548f980b1f8501468d7287f') { throw 'Wrong source hash' }
+          @'
+          import os,re,zipfile
+          out=[]
+          terms=('keycaps: prompt','keycaps: token','keycaps: icon source','NOT redirected','hook: icon source slot holds')
+          with zipfile.ZipFile('source.zip') as archive:
+              for name in archive.namelist():
+                  if not name.endswith('.rs') or '/truekeys/' not in name:
+                      continue
+                  lines=archive.read(name).decode('utf-8','replace').splitlines()
+                  hits=[i for i,line in enumerate(lines) if any(t in line for t in terms)]
+                  if not hits:
+                      continue
+                  out.append(name)
+                  for i in hits:
+                      funcs=[l.strip() for l in lines[:i+1] if re.search(r'\bfn\s+\w+',l)]
+                      if funcs:
+                          out.append('Nearest function: '+funcs[-1])
+                      out += [f'{k+1}: {lines[k]}' for k in range(max(0,i-3),min(len(lines),i+5))]
+                  out += ['Test declaration: '+lines[i+1].strip() for i,line in enumerate(lines[:-1]) if '#[test]' in line]
+          if not out:
+              out.append('No exact source match found')
+          print('\n'.join(out))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:
+              f.write('\n'.join('    '+line for line in out)+'\n')
+          '@ | Set-Content source_context.py -Encoding utf8
+          python source_context.py
