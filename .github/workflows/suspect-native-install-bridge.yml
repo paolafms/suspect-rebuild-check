@@ -1,0 +1,280 @@
+name: Suspect Native 3.2.0 install through GitHub-only proxy
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-install-bridge.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [background_disabled]
+    env:
+      ECS_MODE: ${{ matrix.mode }}
+    timeout-minutes: 8
+    steps:
+      - name: Monitor official executable without game files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile procmon.zip
+          Expand-Archive procmon.zip tools
+          $mon = (Resolve-Path tools/Procmon64.exe).Path
+          if ((Get-AuthenticodeSignature $mon).Status -ne 'Valid') { throw 'Procmon signature invalid' }
+          Invoke-WebRequest https://github.com/DKSus17/Suspect/releases/download/v3.2.0/Suspect-Launcher.exe -OutFile Suspect-Launcher.exe
+          $exe = (Resolve-Path Suspect-Launcher.exe).Path
+          if ((Get-FileHash $exe).Hash -ne 'b224e7e71df8a49353fb61bb58d09c5a5b259cc2093f217a1035560f4c0b6755') { throw 'Unexpected release hash' }
+          $pml = Join-Path $PWD audit.pml
+          $csv = Join-Path $PWD audit.csv
+          auditpol /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable
+          if ($LASTEXITCODE) { throw 'WFP audit configuration failed' }
+          if (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) { throw 'Firewall profile disabled' }
+          Start-Process $mon -ArgumentList "/AcceptEula /Quiet /Minimized /BackingFile $pml"
+          Start-Process $mon -ArgumentList '/WaitForIdle' -Wait
+          $etl = Join-Path $PWD dns.etl
+          logman start SuspectDns -p Microsoft-Windows-DNS-Client 0xFFFFFFFFFFFFFFFF 5 -o $etl -ets
+          if ($LASTEXITCODE) { throw 'DNS tracing did not start' }
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          if ($false) {
+            $edge = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+            New-Item -Path $edge -Force | Out-Null
+            New-ItemProperty -Path $edge -Name ExperimentationAndConfigurationServiceControl -PropertyType DWord -Value 0 -Force | Out-Null
+          }
+          $netlog = Join-Path $env:RUNNER_TEMP suspect-headers.json
+          $flags = "--log-net-log=$netlog --net-log-capture-mode=IncludeSensitive"
+          if ($env:ECS_MODE -eq 'background_disabled') { $flags += ' --disable-background-networking --remote-debugging-port=9333 --proxy-server=http://127.0.0.1:9494' }
+          New-Item -Path $policy -Force | Out-Null
+          New-ItemProperty -Path $policy -Name 'Suspect-Launcher.exe' -PropertyType String -Value $flags -Force | Out-Null
+          @'
+          import concurrent.futures, json, select, socket, socketserver
+          from pathlib import Path
+          hosts = json.loads(Path('github-hosts.json').read_text(encoding='utf-8-sig'))
+          class Handler(socketserver.StreamRequestHandler):
+              def handle(self):
+                  self.connection.settimeout(20)
+                  first = self.rfile.readline(8192).decode('ascii', errors='replace').split()
+                  if len(first) != 3:
+                      return
+                  for i in range(100):
+                      line = self.rfile.readline(8192)
+                      if line in (b'\r\n', b'\n', b''):
+                          break
+                  method, destination, _ = first
+                  host, _, port = destination.lower().rpartition(':')
+                  if method != 'CONNECT' or port != '443' or host not in hosts:
+                      print(json.dumps({'decision':'deny','host':host}), flush=True)
+                      self.wfile.write(b'HTTP/1.1 403 Forbidden\r\n\r\n')
+                      return
+                  print(json.dumps({'decision':'allow','host':host}), flush=True)
+                  ips = hosts[host]
+                  if isinstance(ips, str):
+                      ips = [ips]
+                  for ip in ips:
+                      try:
+                          upstream = socket.create_connection((ip, 443), timeout=5)
+                          break
+                      except OSError:
+                          continue
+                  else:
+                      self.wfile.write(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+                      return
+                  with upstream:
+                      self.wfile.write(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                      pair = (upstream, self.connection)
+                      while True:
+                          readable, _, _ = select.select(pair, (), (), 35)
+                          if not readable:
+                              return
+                          for sender in readable:
+                              data = sender.recv(65536)
+                              if not data:
+                                  return
+                              pair[1 if sender is upstream else 0].sendall(data)
+          class Proxy(socketserver.ThreadingTCPServer):
+              daemon_threads = True
+          with Proxy(('127.0.0.1', 9494), Handler) as server:
+              server.serve_forever()
+          '@ | Set-Content proxy.py -Encoding utf8
+          $hosts = [ordered]@{}
+          foreach ($githubHost in @('github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')) {
+            $ips = @(Resolve-DnsName $githubHost -Type A | Where-Object IPAddress | Select-Object -ExpandProperty IPAddress -Unique)
+            if (-not $ips.Count) { throw "Cannot resolve $githubHost" }
+            $hosts[$githubHost] = $ips
+          }
+          $hosts | ConvertTo-Json -Compress | Set-Content github-hosts.json -Encoding utf8
+          function IpNumber([string]$ip) {
+            $bytes = ([Net.IPAddress]::Parse($ip)).GetAddressBytes()
+            [array]::Reverse($bytes)
+            [uint64][BitConverter]::ToUInt32($bytes,0)
+          }
+          function IpText([uint64]$number) {
+            $bytes = [BitConverter]::GetBytes([uint32]$number)
+            [array]::Reverse($bytes)
+            ([Net.IPAddress]::new($bytes)).ToString()
+          }
+          $allowed = @($hosts.Values | ForEach-Object { $_ } | ForEach-Object { IpNumber $_ } | Sort-Object -Unique)
+          $denied = @()
+          $first = [uint64]1
+          foreach ($n in $allowed) {
+            if ($first -lt $n) { $denied += "$(IpText $first)-$(IpText ($n-1))" }
+            $first = $n+1
+          }
+          if ($first -lt [uint64]4294967294) { $denied += "$(IpText $first)-255.255.255.254" }
+          $denied += '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+          $proxy = Start-Process python -ArgumentList '-I proxy.py' -RedirectStandardOutput proxy-events.jsonl -RedirectStandardError proxy-errors.log -PassThru
+          if (-not (Test-NetConnection 127.0.0.1 -Port 9494 -InformationLevel Quiet -WarningAction SilentlyContinue)) { throw 'Local proxy unavailable' }
+          python -m pip install --disable-pip-version-check websocket-client==1.8.0
+          if ($LASTEXITCODE) { throw 'Cannot prepare local WebView automation' }
+          @'
+          import json, time, urllib.request
+          import websocket
+          expr = """(() => {
+            if (window.__nativeAudit) return window.__nativeAudit;
+            if (!document.documentElement.dataset.vsPage) return {state:'loading'};
+            const api = window.__TAURI__?.core ?? window.__TAURI_INTERNALS__;
+            if (!api?.invoke) return {state:'bridge unavailable'};
+            window.__nativeAudit = {state:'requested', page:document.documentElement.dataset.vsPage};
+            Promise.resolve(api.invoke('native_update')).then(value => {
+              window.__nativeAudit = {state:'complete',native:value?.native};
+            }, error => {window.__nativeAudit={state:'install error',error:String(error)};});
+            return window.__nativeAudit;
+          })()"""
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          previous = None
+          end = time.monotonic() + 31
+          while time.monotonic() < end:
+              try:
+                  with opener.open('http://127.0.0.1:9333/json/list', timeout=1) as response:
+                      targets = json.load(response)
+                  for target in targets:
+                      if target.get('type') != 'page' or 'tauri' not in target.get('url', ''):
+                          continue
+                      connection = websocket.create_connection(target['webSocketDebuggerUrl'], timeout=2, suppress_origin=True)
+                      try:
+                          connection.send(json.dumps({'id':1,'method':'Runtime.evaluate','params':{'expression':expr,'returnByValue':True}}))
+                          while True:
+                              message = json.loads(connection.recv())
+                              if message.get('id') == 1:
+                                  break
+                          data = message.get('result',{}).get('result',{}).get('value') or message.get('error') or message.get('result',{}).get('exceptionDetails')
+                          if data != previous:
+                              print(json.dumps(data), flush=True)
+                              previous = data
+                          if isinstance(data,dict) and data.get('state') in ('complete','install error'):
+                              raise SystemExit(0)
+                      finally:
+                          connection.close(timeout=0)
+              except Exception as exc:
+                  error = str(exc)
+                  if error != previous:
+                      print(json.dumps({'automationError':error}), flush=True)
+                      previous = error
+              time.sleep(0.75)
+          '@ | Set-Content invoke-native.py -Encoding utf8
+          $rules = @()
+          $rules += New-NetFirewallRule -DisplayName 'Suspect VM restrict global egress to GitHub addresses' -Direction Outbound -Action Block -RemoteAddress $denied -Profile Any
+          $rules += New-NetFirewallRule -DisplayName 'Suspect launcher direct outbound block' -Direction Outbound -Action Block -Program $exe -Profile Any
+          try {
+            foreach ($rule in $rules) { if (-not (Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore)) { throw 'Outbound block is not active' } }
+            $start = Get-Date
+            $info = [Diagnostics.ProcessStartInfo]::new($exe)
+            $info.WorkingDirectory = $PWD.Path
+            $info.UseShellExecute = $false
+            foreach ($key in @($info.Environment.Keys)) {
+              if ($key -notin @('SystemRoot','WINDIR','TEMP','TMP','PATH','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','COMSPEC','SYSTEMDRIVE','PATHEXT')) { $info.Environment.Remove($key) | Out-Null }
+            }
+
+            $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = $flags
+            $info.Environment['HTTPS_PROXY'] = 'http://127.0.0.1:9494'
+            $info.Environment['HTTP_PROXY'] = 'http://127.0.0.1:9494'
+            $auditHome = Join-Path $env:RUNNER_TEMP suspect-native-install
+            $info.Environment['SUSPECT_HOME'] = $auditHome
+            $proc = [Diagnostics.Process]::Start($info)
+            $ui = @(python -I invoke-native.py | ForEach-Object { $_ | ConvertFrom-Json })
+            $newHash = '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'
+            $installedHash = $null
+            for ($i=0; $i -lt 27; $i++) {
+              $noteFile = Get-ChildItem -LiteralPath $auditHome -Filter suspect-native.json -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($noteFile) {
+                $note = Get-Content -LiteralPath $noteFile.FullName -Raw | ConvertFrom-Json
+                $nativeExe = Join-Path $noteFile.DirectoryName suspect-native.exe
+                if (Test-Path -LiteralPath $nativeExe) { $installedHash = (Get-FileHash -LiteralPath $nativeExe -ErrorAction SilentlyContinue).Hash }
+              }
+              if ($installedHash -eq $newHash) { break }
+              Start-Sleep -Seconds 1
+            }
+            $filesFound = @(Get-ChildItem -LiteralPath $auditHome -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'native|part|update' } | Select-Object -First 20 Name,Length)
+            $restarted = @(Get-CimInstance Win32_Process -Filter "Name='Suspect-Launcher.exe'" | Where-Object { $_.ExecutablePath -eq $exe -and $_.ProcessId -ne $proc.Id }).Count
+            $proc.Refresh()
+            $windowOpened = $proc.MainWindowHandle -ne [IntPtr]::Zero
+            if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null }
+            Start-Sleep -Seconds 4
+            $proc.Refresh()
+            $exited = $proc.HasExited
+            $exitCode = if ($exited) { $proc.ExitCode } else { $null }
+            Start-Process $mon -ArgumentList '/Terminate' -Wait
+            Start-Process $mon -ArgumentList "/AcceptEula /Quiet /OpenLog $pml /SaveAs $csv" -Wait
+            $ids = [Collections.Generic.HashSet[int]]::new()
+            $ids.Add($proc.Id) | Out-Null
+            $rows = Import-Csv $csv
+            do {
+              $count = $ids.Count
+              foreach ($row in $rows) {
+                if ($row.Operation -eq 'Process Create' -and $ids.Contains([int]$row.PID) -and $row.Detail -match '^PID: (\d+)') { $ids.Add([int]$Matches[1]) | Out-Null }
+              }
+            } while ($ids.Count -gt $count)
+            foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            $end = Get-Date
+          } finally {
+            logman stop SuspectDns -ets
+            if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
+            Get-Process Suspect-Launcher -ErrorAction SilentlyContinue | Where-Object Path -eq $exe | Stop-Process -Force -ErrorAction SilentlyContinue
+            Stop-Process -Id $proxy.Id -Force -ErrorAction SilentlyContinue
+            $rules | Remove-NetFirewallRule
+          }
+          $events = @($rows | Where-Object { $ids.Contains([int]$_.PID) })
+          if (-not $events.Count) { throw 'No target events captured' }
+          $blocked = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=5157; StartTime=$start; EndTime=$end} -ErrorAction SilentlyContinue | ForEach-Object {
+            $fields = @{}
+            foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) { $fields[$field.Name] = $field.'#text' }
+            if ($fields.ProcessID -match '^\d+$' -and $ids.Contains([int]$fields.ProcessID)) {
+              [pscustomobject]@{ pid=$fields.ProcessID; address=$fields.DestAddress; port=$fields.DestPort; protocol=$fields.Protocol }
+            }
+          })
+          $dns = @(Get-WinEvent -Path $etl -Oldest -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($ids.Contains([int]$_.ProcessId)) {
+              $d = @{}
+              foreach ($f in ([xml]$_.ToXml()).Event.EventData.Data) { if ($f.Name -match 'QueryName|QueryType|QueryStatus|HostName') { $d[$f.Name] = $f.'#text' } }
+              if ($d.Count) { [pscustomobject]@{ pid=$_.ProcessId; event=$_.Id; data=$d } }
+            }
+          })
+          $webview = @()
+          if (Test-Path $netlog) {
+            $line = Get-Content $netlog -Raw
+            $webview = @([regex]::Matches($line, '"(?:url|host|hostname|host_and_port|origin|group_id)"\s*:\s*"([^"]+)"') | ForEach-Object {
+              $value = $_.Groups[1].Value
+              if ($value -match '^(?:(?:https?|wss?)://)?([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(?::\d+)?(?:/|$)') { $Matches[1].ToLowerInvariant() }
+            } | Sort-Object -Unique)
+          }
+          $ecs = @()
+          if (Test-Path $netlog) {
+            $ecs = @(Get-Content $netlog | Where-Object { $_ -match 'config\.edge\.skype\.com' } | ForEach-Object {
+              try { $obj = $_.TrimEnd(',') | ConvertFrom-Json -ErrorAction Stop } catch { return }
+              $p = $obj.params
+              $headerNames = @($p.headers | ForEach-Object { if ($_ -match '^([a-zA-Z0-9-]+):') { $Matches[1] } })
+              $keys = @()
+              if ($p.url -and $p.url -match '^https://config\.edge\.skype\.com/') { $keys = @(([uri]$p.url).Query.TrimStart('?').Split('&') | ForEach-Object { ($_ -split '=',2)[0] }) }
+              [pscustomobject]@{ type=$obj.type; source=$obj.source.id; method=$p.method; headerNames=$headerNames; queryKeys=$keys; hasUpload=($null -ne $p.upload_id) }
+            })
+          }
+          $result = [ordered]@{
+            exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
+            operations=@($events | Group-Object Operation | Sort-Object Count -Descending | Select-Object Name,Count)
+            ui=$ui; filesFound=$filesFound; nativeNote=$note; installedHash=$installedHash; expectedHash=$newHash; restarted=$restarted; proxyEvents=@(Get-Content proxy-events.jsonl | ForEach-Object { $_ | ConvertFrom-Json }); mode=$env:ECS_MODE; windowOpened=$windowOpened; flagsSeen=$flagSeen; ecs=$ecs; webviewNetlogExists=(Test-Path $netlog); webviewHosts=$webview; dns=$dns; blockedConnections=$blocked
+            noteworthy=@($events | Where-Object { $_.Operation -match 'Write|SetValue|Process |TCP|UDP|Rename|Delete' } | Select-Object -First 6 'Process Name',Operation,Path,Result)
+          }
+          $json = $result | ConvertTo-Json -Depth 6
+          $json
+          ('~~~json' + [Environment]::NewLine + $json + [Environment]::NewLine + '~~~') | Add-Content $env:GITHUB_STEP_SUMMARY
