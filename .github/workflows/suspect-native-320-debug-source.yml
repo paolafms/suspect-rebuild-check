@@ -1,0 +1,131 @@
+name: Match Native 3.2.0 debugger path to published source
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-320-debug-source.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  trace:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Compare published call sites with a clean Microsoft CRT reference
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Invoke-WebRequest 'https://github.com/DKSus17/Suspect/releases/download/v3.2.0/Suspect-Native-3.2.0.exe' -OutFile published.exe
+          if ((Get-FileHash published.exe).Hash -ne '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6') { throw 'Wrong release hash' }
+          Invoke-WebRequest 'https://github.com/DKSus17/Suspect/releases/download/v3.2.0/Suspect-Native-3.2.0-source.zip' -OutFile official-source.zip
+          if ((Get-FileHash official-source.zip).Hash -ne 'cedc54df0b01de271f3ba18be1d8d66fabd0bb3e47513d67002268d6736f15a9') { throw 'Wrong source hash' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          #include <cstdio>
+          __declspec(noinline) int sample(int i) {
+              volatile char bytes[32] = {};
+              bytes[static_cast<unsigned>(i) % sizeof(bytes)] = 7;
+              return bytes[0];
+          }
+          int main(int argc, char**) {
+              std::printf("%d\n",sample(argc));
+              return 0;
+          }
+          '@ | Set-Content reference.cpp -Encoding ascii
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          cl /nologo /O2 /MT /GS /EHsc reference.cpp /Fe:reference.exe
+          @'
+          import bisect, hashlib, json, os, re, struct, zlib
+          from pathlib import Path
+          import capstone, pefile
+          from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
+          wanted={'IsDebuggerPresent','UnhandledExceptionFilter'}
+          def sha(blob): return hashlib.sha256(blob).hexdigest()
+          def locate(p, wanted_slots):
+              hits=set()
+              for s in p.sections:
+                  if not s.Characteristics & 0x20000000: continue
+                  raw=s.get_data()[:s.Misc_VirtualSize]; rva=s.VirtualAddress
+                  for m in re.finditer(rb'[\xff\x8b\x8d]',raw):
+                      at=m.start()
+                      if at+6>len(raw) or raw[at+1]&0xc7!=5: continue
+                      target=rva+at+6+struct.unpack_from('<i',raw,at+2)[0]
+                      if target in wanted_slots: hits.add(rva+at)
+              return hits
+          def scan(label, data):
+              p=pefile.PE(data=data)
+              base=p.OPTIONAL_HEADER.ImageBase
+              slots={i.address-base:i.name.decode() for imp in p.DIRECTORY_ENTRY_IMPORT for i in imp.imports if i.name}
+              decoder=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64); decoder.detail=True
+              ranges=sorted({(x.struct.BeginAddress,x.struct.EndAddress) for x in getattr(p,'DIRECTORY_ENTRY_EXCEPTION',[])})
+              starts=[x[0] for x in ranges]
+              def owner(pos):
+                  n=bisect.bisect_right(starts,pos)-1
+                  return ranges[n] if n>=0 and pos<ranges[n][1] else None
+              def direct(i):
+                  if i.operands and i.operands[0].type==X86_OP_IMM and i.mnemonic in ('call','jmp'): return i.operands[0].imm
+              def rip(i):
+                  return [i.address+i.size+o.mem.disp for o in i.operands if o.type==X86_OP_MEM and o.mem.base==X86_REG_RIP]
+              candidates=locate(p,{r for r,n in slots.items() if n in wanted})
+              regions={owner(r) for r in candidates}-{None}
+              thunks={}
+              for r in sorted(candidates):
+                  if owner(r) is None:
+                      item=next(decoder.disasm(p.get_data(r,15),r,count=1),None)
+                      if item and item.mnemonic=='jmp':
+                          for ref in rip(item):
+                              if slots.get(ref) in wanted: thunks[r]=slots[ref]
+              if thunks:
+                  for s in p.sections:
+                      if not s.Characteristics&0x20000000: continue
+                      raw=s.get_data()[:s.Misc_VirtualSize]
+                      for m in re.finditer(rb'[\xe8\xe9]',raw):
+                          pos=m.start(); r=s.VirtualAddress+pos
+                          if pos+5<=len(raw) and r+5+struct.unpack_from('<i',raw,pos+1)[0] in thunks and owner(r): regions.add(owner(r))
+              output=[]
+              for begin,end in sorted(regions):
+                  ins=list(decoder.disasm(p.get_data(begin,end-begin),begin))
+                  def name(i): return next((slots[a] for a in rip(i) if a in slots),None) or thunks.get(direct(i))
+                  hits=[dict(rva=hex(i.address),op=i.mnemonic,symbol=name(i)) for i in ins if name(i) in wanted]
+                  if not hits: continue
+                  fmt=lambda i: f'{i.address:x}: {i.mnemonic} {i.op_str}'+(f' [{name(i)}]' if name(i) else '')
+                  output.append(dict(start=hex(begin),end=hex(end),hits=hits,imports=[name(i) for i in ins if name(i)],markers=[fmt(i) for i in ins if i.mnemonic=='int' or '0xc0000409' in i.op_str or '0x40000015' in i.op_str],asm=[fmt(i) for i in ins][:160]))
+              covered={int(h['rva'],16) for item in output for h in item['hits']}
+              unassigned=[]
+              for r in sorted(candidates):
+                  for back in (0,1):
+                      if r<back or r in covered or r in thunks or r-back in covered: continue
+                      item=next(decoder.disasm(p.get_data(r-back,15),r-back,count=1),None)
+                      if item and item.mnemonic in ('call','jmp','mov','lea'):
+                          names=[slots[a] for a in rip(item) if slots.get(a) in wanted]
+                          if names: unassigned.append(dict(rva=hex(r-back),op=item.mnemonic,targets=names))
+              return dict(name=label,sha256=sha(data),entry=hex(p.OPTIONAL_HEADER.AddressOfEntryPoint),linker=f'{p.OPTIONAL_HEADER.MajorLinkerVersion}.{p.OPTIONAL_HEADER.MinorLinkerVersion}',imports=[n for n in slots.values() if n in wanted],thunks={hex(k):v for k,v in thunks.items()},callers=output,unassigned_candidates=unassigned)
+          outer=Path('published.exe').read_bytes()
+          pe=pefile.PE(data=outer,fast_load=True)
+          rdata=next(s.get_data() for s in pe.sections if s.Name.startswith(b'.rdata'))
+          components=[('published-exe',outer),('clean-msvc-reference',Path('reference.exe').read_bytes())]
+          for label,offset,length,want in [('published-dll',2865120,11429230,'95add6dec8878e9d0d1ec828b75f67a1611b866d23b7ddd764f5c400b7a3774b'),('published-helper',14294414,118511,'840c214a5c7bfa9c6d4bf9e52af237588fb4c2a4c50647c563a9a46551a24d3d')]:
+              data=zlib.decompress(rdata[offset:offset+length],-15)
+              assert sha(data)==want
+              components.append((label,data))
+          import zipfile
+          dll = dict(components)['published-dll']
+          inner = pefile.PE(data=dll,fast_load=True)
+          addresses={0x593829+0x96058a:0x53,0x593932+0x96040b:0x39,0x5939d9+0x9603a7:100,0x593863+0x9604fd:110,0x59396c+0x9603f4:100}
+          strings={hex(r):inner.get_data(r,n).decode('utf8',errors='replace') for r,n in addresses.items()}
+          source_hits=[]
+          with zipfile.ZipFile('official-source.zip') as z:
+              for item in z.infolist():
+                  if not item.filename.endswith(('.rs','.c','.cpp','.h')) or item.file_size>2000000: continue
+                  lines=z.read(item).decode('utf8','replace').splitlines()
+                  for index,line in enumerate(lines):
+                      if re.search(r'\b(?:IsDebuggerPresent|DebugBreak|UnhandledExceptionFilter)\b',line):
+                          source_hits.append({'file':item.filename,'line':index+1,'text':lines[max(0,index-4):index+5]})
+          traces=[scan(label,blob) for label,blob in components]
+          result=json.dumps({'dll_strings':strings,'source_hits':source_hits[:110],'callers':{x['name']:[{'start':y['start'],'hits':y['hits'],'imports':y['imports'],'markers':y['markers']} for y in x['callers']] for x in traces}},indent=2)
+          print(result)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as out: out.write('~~~json\n'+result+'\n~~~\n')
+          '@ | Set-Content trace.py -Encoding utf8
+          python -I trace.py
