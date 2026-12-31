@@ -27,11 +27,14 @@ jobs:
           if [[ -z "$IMAGE" ]]; then IMAGE='system-images;android-30;google_apis;x86_64'; fi
           echo "Selected: $IMAGE"
           timeout 300 sdkmanager emulator platform-tools "$IMAGE"
+          export ANDROID_AVD_HOME="$D/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd -n everycine-lab -k "$IMAGE" --force
       - name: Launch APK with a loopback-only network
         shell: bash
         run: |
           cd "$LAB"
+          export ANDROID_AVD_HOME="$LAB/avd"
           cat > proxy.py <<'PY'
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from urllib.parse import urlsplit
@@ -48,11 +51,16 @@ jobs:
           cat > run.sh <<'SH'
           set -euo pipefail
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$PWD/avd"
+          emulator -list-avds
+          emulator -accel-check
           ip -brief link
           test -z "$(ip route show default)"
           test -z "$(ip -6 route show default)"
           python3 -u proxy.py >proxy.log 2>&1 &
           emulator -avd everycine-lab -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -http-proxy http://127.0.0.1:8899 -dns-server 192.0.2.53 -tcpdump traffic.pcap > emulator.log 2>&1 &
+          sleep 4
+          kill -0 "$!" || { cat emulator.log; exit 1; }
           timeout 150 adb wait-for-device
           timeout 150 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
           adb shell getprop ro.product.cpu.abilist
