@@ -1,0 +1,43 @@
+name: Compare published Native executables
+on:
+  push:
+    paths: ['.github/workflows/native-release-delta.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          set -eu
+          pip -q install pefile==2024.8.26
+          for v in 3.2.0 3.3.0; do curl -fsSL "https://github.com/DKSus17/Suspect/releases/download/v$v/Suspect-Native-$v.exe" -o "$v.exe"; done
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib,re,struct,pefile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          def examine(v,expected):
+              data=Path(v+'.exe').read_bytes(); h=hashlib.sha256(data).hexdigest();print(v,len(data),h);assert h==expected
+              images=[]
+              for m in re.finditer(b'MZ',data):
+                  pos=m.start()
+                  if pos+64>len(data):continue
+                  hdr=pos+int.from_bytes(data[pos+60:pos+64],'little')
+                  if data[hdr:hdr+4]!=bytes([80,69,0,0]):continue
+                  try:
+                      pe=pefile.PE(data=data[pos:],fast_load=True);pe.parse_data_directories(directories=[1,13,0]); end=max(s.PointerToRawData+s.SizeOfRawData for s in pe.sections); assert end<=len(data)-pos
+                  except Exception:continue
+                  name=getattr(getattr(pe,'DIRECTORY_ENTRY_EXPORT',None),'name',None); sections=[s.Name.rstrip(bytes([0])).decode(errors='replace') for s in pe.sections];imp=set()
+                  for table in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT'):
+                      for d in getattr(pe,table,[]):
+                          for f in d.imports:imp.add(d.dll.decode().lower()+'!'+(f.name.decode(errors='replace') if f.name else str(f.ordinal)))
+                  print('IMAGE',hex(pos),name,end,hashlib.sha256(data[pos:pos+end]).hexdigest(),sections);images.append(imp)
+              strings=re.findall(rb'[ -~]{6,}',data)+[s.replace(bytes([0]),b'') for s in re.findall(rb'(?:[ -~]\x00){6,}',data)]
+              hosts=set(); indicators=set()
+              for s in strings:
+                  for d in re.findall(rb'https?://([A-Za-z0-9.-]+)',s,re.I):hosts.add(d.decode().lower())
+                  for k in (b'powershell.exe',b'cmd.exe',b'schtasks',b'currentversion\\run',b'lsass.exe',b'cryptunprotectdata',b'writeprocessmemory',b'createremotethread',b'winhttp',b'drivers\\etc\\hosts'):
+                      if k in s.lower():indicators.add(k.decode())
+              return images,hosts,indicators
+          print('~~~');a,ah,ai=examine('3.2.0','3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6');b,bh,bi=examine('3.3.0','905bcffc4dbf102394355ea9926307c739a17a6edca9906655968bff7f45b5d1')
+          print('NEW IMPORTS (whole package)',sorted(set.union(*b)-set.union(*a)));print('NEW HOST STRINGS', sorted(bh-ah));print('INDICATORS BEFORE',sorted(ai),'AFTER',sorted(bi));print('~~~')
+          PY
