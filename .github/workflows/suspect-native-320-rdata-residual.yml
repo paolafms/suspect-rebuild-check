@@ -1,0 +1,302 @@
+name: Compare Native 3.2.0 residual rdata
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-320-rdata-residual.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 65
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Verify official source and build with the locked dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import hashlib
+          import json
+          import os
+          import re
+          import struct
+          import zipfile
+          import zlib
+          from pathlib import Path
+          
+          import pefile
+          
+          
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def info(data):
+              return pefile.PE(data=data), {'sha256': digest(data)}
+          
+          def payloads(p):
+              blob = next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+              view = memoryview(blob)
+              at = 0
+              found = {}
+              images = {}
+              while at < len(blob)-64:
+                  off=at
+                  at+=1
+                  if blob[off] & 6 == 6:
+                      continue
+                  try:
+                      probe=zlib.decompressobj(-15).decompress(view[off:off+2048],32)
+                      if not (probe.startswith((b'MZ',b'VICPSOS1')) or b'MICROSOFT' in probe.upper()):
+                          continue
+                      d=zlib.decompressobj(-15)
+                      out=d.decompress(view[off:],96*1024**2)
+                      if not d.eof or len(out)<128:
+                          continue
+                      size=len(blob)-off-len(d.unused_data)
+                      if out.startswith(b'MZ'):
+                          obj, stats=info(out)
+                          exp=getattr(obj,'DIRECTORY_ENTRY_EXPORT',None)
+                          name=('dll:'+obj.get_string_at_rva(exp.struct.Name).decode('ascii','replace')) if exp else ('dll' if obj.is_dll() else 'exe helper')
+                          found[name]=dict(offset=off,compressed=size,**stats)
+                          if name.startswith("dll:suspect_native"): images[name]=(obj,stats)
+                      elif probe.startswith(b'VICPSOS1'):
+                          found['pipeline list']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      else:
+                          found['license text']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      at=off+size
+                  except (zlib.error, pefile.PEFormatError, AttributeError, ValueError):
+                      pass
+              return found,images
+          
+          
+          def source_files():
+              with zipfile.ZipFile('native-source.zip') as archive:
+                  for name in archive.namelist():
+                      path = name.split('/', 1)[-1]
+                      suffix = Path(path).suffix.lower()
+                      known = (
+                          suffix == '.ps1'
+                          or (path.startswith('locales/') and suffix == '.json')
+                          or (path.startswith('shaders/replace/') and suffix in {'.interface', '.views'})
+                          or (path.startswith('native/truekeys/') and suffix in {'.ini', '.tsv'})
+                      )
+                      if known:
+                          content = archive.read(name).replace(b'\r\n', b'\n')
+                          if len(content) >= 64:
+                              yield path, content
+          
+          
+          def mark(mask, offset, length):
+              end = min(offset + length, len(mask))
+              if 0 <= offset < end:
+                  mask[offset:end] = b'\x01' * (end - offset)
+          
+          
+          def prepare(pe, payload, sources):
+              section = next(s for s in pe.sections if s.Name.startswith(b'.rdata'))
+              rva = section.VirtualAddress
+              raw = section.get_data()[:section.Misc_VirtualSize]
+              mask = bytearray(len(raw))
+              files = []
+              for name, lf in sources:
+                  for encoding, blob in (('CRLF', lf.replace(b'\n', b'\r\n')), ('LF', lf)):
+                      if encoding == 'CRLF' and blob == lf:
+                          continue
+                      start = 0
+                      while True:
+                          offset = raw.find(blob, start)
+                          if offset < 0:
+                              break
+                          if not all(mask[offset:offset + len(blob)]):
+                              files.append({'path': name, 'line_endings': encoding, 'bytes': len(blob), 'rva': hex(rva + offset)})
+                              mark(mask, offset, len(blob))
+                          start = offset + len(blob)
+              text_bytes = mask.count(1)
+              for record in payload.values():
+                  mark(mask, record['offset'], record['compressed'])
+              other_bytes = mask.count(1) - text_bytes
+              normalized = bytearray(raw)
+              relocations = 0
+              for table in getattr(pe, 'DIRECTORY_ENTRY_BASERELOC', []):
+                  for entry in table.entries:
+                      off = entry.rva - rva
+                      if entry.type != 10 or not 0 <= off <= len(raw) - 8 or any(mask[off:off+8]):
+                          continue
+                      destination = struct.unpack_from('<Q', raw, off)[0] - pe.OPTIONAL_HEADER.ImageBase
+                      target = pe.get_section_by_rva(destination)
+                      if target:
+                          normalized[off:off+8] = target.Name
+                          relocations += 1
+              return bytes(normalized), bytes(mask), rva, {
+                  'section_bytes': len(raw), 'masked_text_bytes': text_bytes,
+                  'matched_source_files': len({row['path'] for row in files}),
+                  'masked_compressed_bytes': other_bytes, 'normalized_relocations': relocations,
+                  'matched_file_types': sorted({Path(row['path']).suffix for row in files}),
+              }
+          
+          
+          def compare_direction(first, second):
+              raw, mask, rva, _ = first
+              counterpart, _, _, _ = second
+              residual = []
+              compared = matched = 0
+              min_window = 96
+              for region in re.finditer(rb'\x00+', mask):
+                  start, stop = region.span()
+                  compared += stop - start
+                  offset = start
+                  while offset < stop:
+                      end = min(offset + 768, stop)
+                      block = raw[offset:end]
+                      if block in counterpart:
+                          matched += len(block)
+                      else:
+                          for pos in range(offset, end, min_window):
+                              cell = raw[pos:min(pos + min_window, end)]
+                              if cell in counterpart:
+                                  matched += len(cell)
+                              elif residual and residual[-1][1] == pos:
+                                  residual[-1] = (residual[-1][0], pos + len(cell))
+                              else:
+                                  residual.append((pos, pos + len(cell)))
+                      offset = end
+              biggest = []
+              for a,b in sorted(residual, key=lambda span: span[1]-span[0], reverse=True)[:12]:
+                  block = raw[a:b]
+                  readable = re.findall(rb'[ -~]{14,}', block)
+                  text_only = [s[:115].decode('ascii') for s in readable if s not in counterpart]
+                  biggest.append({'rva': hex(rva+a), 'bytes': b-a, 'sha256': digest(block),
+                                  'text_fragments_without_exact_match': text_only[:4]})
+              return {'bytes_tested': compared, 'bytes_in_windows_found_elsewhere': matched,
+                      'residual_window_bytes': compared-matched, 'residual_ranges': len(residual),
+                      'largest_residual_ranges': biggest,
+                      'note': 'Missing windows can mix matching bytes with altered layout, constants or fragments. Counts do not establish extra executable code.'}
+          
+          
+          published, pub_info = info(Path('published-native.exe').read_bytes())
+          rebuilt, build_info = info(Path('rebuilt-native.exe').read_bytes())
+          assert pub_info['sha256'] == '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'
+          pub_payload, pub_images = payloads(published)
+          build_payload, build_images = payloads(rebuilt)
+          expected = {'dll:D3D12Core.dll', 'dll:suspect_native.dll', 'exe helper', 'license text'}
+          assert expected <= pub_payload.keys() and expected <= build_payload.keys()
+          src = list(source_files())
+          assert src
+          out = {'published_exe': pub_info, 'rebuilt_exe': build_info, 'components': {}}
+          for name, left, right, left_payload, right_payload in (
+              ('outer', published, rebuilt, pub_payload, build_payload),
+              ('suspect_native.dll', pub_images['dll:suspect_native.dll'][0], build_images['dll:suspect_native.dll'][0], {}, {}),
+          ):
+              a = prepare(left, left_payload, src)
+              b = prepare(right, right_payload, src)
+              assert a[3]['matched_source_files'] and b[3]['matched_source_files']
+              print(f'Comparing {name}: {a[3]} versus {b[3]}', flush=True)
+              out['components'][name] = {'published': a[3], 'rebuilt': b[3],
+                                        'published_against_rebuilt': compare_direction(a,b),
+                                        'rebuilt_against_published': compare_direction(b,a)}
+          report = json.dumps(out, indent=2, ensure_ascii=True)
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as summary:
+              summary.write('~~~json\n'+report+'\n~~~\n')
+          '@ | Set-Content compare.py -Encoding utf8
+          python -I -m py_compile compare.py
+          $base = 'https://github.com/DKSus17/Suspect/releases/download/v3.2.0'
+          Invoke-WebRequest "$base/Suspect-Native-3.2.0-source.zip" -OutFile native-source.zip
+          if ((Get-FileHash native-source.zip).Hash -ne 'cedc54df0b01de271f3ba18be1d8d66fabd0bb3e47513d67002268d6736f15a9') { throw 'Wrong source archive hash' }
+          Invoke-WebRequest "$base/Suspect-Native-3.2.0.exe" -OutFile published-native.exe
+          if ((Get-FileHash published-native.exe).Hash -ne '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6') { throw 'Published file differs from installed reference' }
+          Expand-Archive native-source.zip native-source
+          $source = @(Get-ChildItem native-source -Directory)
+          if ($source.Count -ne 1) { throw 'Expected one source directory' }
+          $manifest = Get-ChildItem $source[0].FullName -Recurse -Filter Cargo.toml -File | Where-Object { $_.FullName -match '[\\/]apps[\\/]suspect[\\/]Cargo.toml$' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $manifest) { throw 'Native app manifest missing' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          import hashlib, zlib, zipfile
+          from pathlib import Path
+          import pefile
+          import capstone
+          p=pefile.PE('published-native.exe',fast_load=True)
+          r=next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+          out=Path('sdk'); out.mkdir()
+          for offset, length, name, wanted in [(15927817,2034603,'D3D12Core.dll','70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0'),(17962420,5278,'microsoft-d3d12-license.txt','1078bb11f0a92e2d3887cc2093fcc5e049f80b564fbff965bf390bebb0c55247')]:
+              data=zlib.decompress(r[offset:offset+length],-15)
+              assert hashlib.sha256(data).hexdigest()==wanted
+              (out/name).write_bytes(data)
+          with zipfile.ZipFile('native-source.zip') as z:
+              Path('source-commit.txt').write_bytes(z.comment)
+          '@ | Set-Content sdk.py -Encoding utf8
+          python -I sdk.py
+          $sdk = (Resolve-Path sdk).Path
+          $sig = Get-AuthenticodeSignature (Join-Path $sdk D3D12Core.dll)
+          "Reused third-party D3D12Core.dll as a fixed build input: signature=$($sig.Status); signer=$($sig.SignerCertificate.Subject)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'Microsoft SDK signature verification failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ toolchain not found' }
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'suspect-vcvars.cmd'
+          @('@echo off', ('call "{0}" -vcvars_ver=14.44' -f $vcvars), 'if errorlevel 1 exit /b 1', 'set') | Set-Content $batch -Encoding ascii
+          foreach ($line in (& cmd.exe /d /c $batch)) {
+            if ($line -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
+          }
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          $version = (Get-Item -LiteralPath $linker).VersionInfo
+          if ($version.FileMajorPart -ne 14 -or $version.FileMinorPart -ne 44) { throw "Expected MSVC linker 14.44, got $($version.FileVersion)" }
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linker
+          "Selected MSVC linker: $($version.FileVersion)" >> $env:GITHUB_STEP_SUMMARY
+          $env:SUSPECT_NATIVE_BUILD = '3.2.0'
+          $env:SUSPECT_NATIVE_BUILD_ID = '3.2.0'
+          $commit = (Get-Content source-commit.txt -Raw).Trim()
+          if ($commit -match '^[0-9a-f]{40}$') { $env:SUSPECT_NATIVE_COMMIT = $commit }
+          $env:SUSPECT_NATIVE_D3D12_DIR = $sdk
+          $env:SUSPECT_NATIVE_NATIVE_DIR = Join-Path $source[0].FullName 'native/target/release'
+          @'
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          paths=[root/'locales'/'en.json',root/'native'/'truekeys'/'config'/'truekeys.ini',root/'native'/'truekeys'/'data'/'actions.tsv']
+          paths.extend(p for p in (root/'shaders'/'replace').rglob('*') if p.suffix in ('.interface','.views','.hlsl','.hlsli') and p.is_file())
+          report=[]
+          for path in paths:
+              data=path.read_bytes()
+              changed=data.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n')
+              if changed!=data:
+                  path.write_bytes(changed)
+                  report.append((str(path.relative_to(root)),len(data),len(changed)))
+          print('Matched Windows source text: '+str(report[:8])+'; total changed files: '+str(len(report)))
+          '@ | Set-Content prepare-text.py -Encoding utf8
+          python -I prepare-text.py $source[0].FullName
+          $root = $source[0].FullName
+          $drive = [char[]]'QOJKLRUVWTIGHMNPSXYZ' | Where-Object { -not [IO.Directory]::Exists("${_}:\") } | Select-Object -First 1
+          if (-not $drive) { throw 'No free drive letter' }
+          subst "${drive}:" $root
+          $mapped = "${drive}:\"
+          $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustRoot = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=/source/suspect-native","--remap-path-prefix=$mapped=/source/suspect-native","--remap-path-prefix=$cargoRoot=/cargo","--remap-path-prefix=$rustRoot=/rustup",'-C','link-arg=/PDBALTPATH:%_PDB%') -join [char]31
+          Push-Location (Join-Path $mapped native)
+          try { cargo build --locked --release -p suspect-native-maker } finally { Pop-Location }
+          $here = $PWD.Path
+          Push-Location $mapped
+          try {
+            rustc -vV
+            cargo -V
+            $meta = cargo metadata --locked --no-deps --format-version 1 --manifest-path $manifest.FullName | ConvertFrom-Json
+            $app = $meta.packages | Where-Object { $_.manifest_path -eq $manifest.FullName }
+            $bin = $app.targets | Where-Object { $_.kind -contains 'bin' -and $_.name -match 'suspect' } | Select-Object -First 1
+            if (-not $bin) { throw 'Native binary target missing' }
+            cargo build --locked --release -p suspect-native --bin $bin.name
+            $artifact = Join-Path $meta.target_directory "release/$($bin.name).exe"
+            Copy-Item -LiteralPath $artifact -Destination (Join-Path $here 'rebuilt-native.exe')
+          } finally { Pop-Location; subst "${drive}:" /d }
+      - name: Compare PE sections, imports, and embedded payloads without running either executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          python -I compare.py
