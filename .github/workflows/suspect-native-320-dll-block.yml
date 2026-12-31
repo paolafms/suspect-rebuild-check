@@ -1,0 +1,397 @@
+name: Trace Native 3.2.0 DLL data block
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-320-dll-block.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 65
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Verify official source and build with the locked dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import hashlib
+          import json
+          import os
+          import re
+          import struct
+          import zipfile
+          import zlib
+          from pathlib import Path
+          
+          import pefile
+          
+          
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def info(data):
+              return pefile.PE(data=data), {'sha256': digest(data)}
+          
+          def payloads(p):
+              blob = next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+              view = memoryview(blob)
+              at = 0
+              found = {}
+              images = {}
+              while at < len(blob)-64:
+                  off=at
+                  at+=1
+                  if blob[off] & 6 == 6:
+                      continue
+                  try:
+                      probe=zlib.decompressobj(-15).decompress(view[off:off+2048],32)
+                      if not (probe.startswith((b'MZ',b'VICPSOS1')) or b'MICROSOFT' in probe.upper()):
+                          continue
+                      d=zlib.decompressobj(-15)
+                      out=d.decompress(view[off:],96*1024**2)
+                      if not d.eof or len(out)<128:
+                          continue
+                      size=len(blob)-off-len(d.unused_data)
+                      if out.startswith(b'MZ'):
+                          obj, stats=info(out)
+                          exp=getattr(obj,'DIRECTORY_ENTRY_EXPORT',None)
+                          name=('dll:'+obj.get_string_at_rva(exp.struct.Name).decode('ascii','replace')) if exp else ('dll' if obj.is_dll() else 'exe helper')
+                          found[name]=dict(offset=off,compressed=size,**stats)
+                          if name.startswith("dll:suspect_native"): images[name]=(obj,stats)
+                      elif probe.startswith(b'VICPSOS1'):
+                          found['pipeline list']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      else:
+                          found['license text']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      at=off+size
+                  except (zlib.error, pefile.PEFormatError, AttributeError, ValueError):
+                      pass
+              return found,images
+          
+          
+          def source_files():
+              with zipfile.ZipFile('native-source.zip') as archive:
+                  for name in archive.namelist():
+                      path = name.split('/', 1)[-1]
+                      suffix = Path(path).suffix.lower()
+                      known = (
+                          suffix == '.ps1'
+                          or (path.startswith('locales/') and suffix == '.json')
+                          or (path.startswith('shaders/replace/') and suffix in {'.interface', '.views'})
+                          or (path.startswith('native/truekeys/') and suffix in {'.ini', '.tsv'})
+                      )
+                      if known:
+                          content = archive.read(name).replace(b'\r\n', b'\n')
+                          if len(content) >= 64:
+                              yield path, content
+          
+          
+          def mark(mask, offset, length):
+              end = min(offset + length, len(mask))
+              if 0 <= offset < end:
+                  mask[offset:end] = b'\x01' * (end - offset)
+          
+          
+          from collections import Counter, defaultdict
+          import capstone
+          
+          BLOCK = 62208
+          PUB = 0x19db561
+          REB = 0x19d25a1
+          rip_pattern = re.compile(r'\[rip(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\]')
+          address_pattern = re.compile(r'0x[0-9a-f]+')
+          
+          
+          def section_raw(pe, rva, length):
+              section = pe.get_section_by_rva(rva)
+              assert section and section.Name.startswith(b'.rdata')
+              off = rva-section.VirtualAddress
+              raw = section.get_data()[:section.Misc_VirtualSize]
+              assert off+length <= len(raw)
+              return raw[off:off+length]
+          
+          
+          def descriptor(pe, target):
+              raw = pe.get_data(target,24)
+              if len(raw) != 24:
+                  return None
+              pointer,length,line,column = struct.unpack('<QQII',raw)
+              address = pointer - pe.OPTIONAL_HEADER.ImageBase
+              section = pe.get_section_by_rva(address) if address >= 0 else None
+              if not section or not section.Name.startswith(b'.rdata') or not 5 <= length <= 4096:
+                  return None
+              payload=pe.get_data(address,length)
+              if len(payload)!=length or not all(32 <= byte < 127 for byte in payload):
+                  return None
+              text=payload.decode('ascii').replace('\\','/')
+              if not 0 < line < 1000000 or not 0 < column < 10000:
+                  return None
+              if '/' not in text or not text.endswith(('.rs','.c','.cpp','.h','.hpp')):
+                  return None
+              text=re.sub(r'^.*?(/library/|/registry/src/|/crates/|/native/|/apps/)',r'\1',text)
+              return text,line,column
+          
+          
+          def unpack_at(pe,start):
+              block=section_raw(pe,start,BLOCK)
+              first=(-start)%8
+              descriptors={}
+              for off in range(first,len(block)-23,8):
+                  decoded=descriptor(pe,start+off)
+                  if decoded:
+                      descriptors[start+off]=decoded
+              return block,descriptors
+          
+          
+          def visit(pe,base,fields):
+              engine = capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
+              refs=[]
+              decoded=0
+              for entry in getattr(pe,'DIRECTORY_ENTRY_EXCEPTION',[]):
+                  begin,end=entry.struct.BeginAddress,entry.struct.EndAddress
+                  if end <= begin:
+                      continue
+                  ops=list(engine.disasm_lite(pe.get_data(begin,end-begin),begin))
+                  hits=[]
+                  for index,(rva,size,mnem,operands) in enumerate(ops):
+                      for match in rip_pattern.finditer(operands):
+                          sign,value=match.groups()
+                          disp=int(value,0) if value else 0
+                          target=rva+size+(-disp if sign=='-' else disp)
+                          if base <= target < base+BLOCK:
+                              hits.append((index,rva,target,mnem))
+                  if not hits:
+                      continue
+                  decoded+=1
+                  cooked=[mn+' '+address_pattern.sub('@',args) for _,_,mn,args in ops]
+                  shape=digest('\n'.join(cooked).encode())
+                  for index,rva,target,mnem in hits:
+                      context='\n'.join(cooked[max(0,index-4):index+5])
+                      named=fields.get(target)
+                      refs.append({'caller':begin,'ip':rva,'target':target,'offset':target-base,
+                                   'operation':mnem,'field':named,'shape':shape,
+                                   'context':digest(context.encode()),'instruction_index':index})
+              return refs,decoded
+          
+          
+          def ref_match(left,right):
+              rest=defaultdict(list)
+              for row in right:
+                  rest[(row['shape'],row['instruction_index'],row['operation'])].append(row)
+              same_field=both_named=0
+              pair_offsets=Counter()
+              outcomes=Counter()
+              unresolved=[]
+              for row in left:
+                  key=(row['shape'],row['instruction_index'],row['operation'])
+                  choices=rest[key]
+                  if choices:
+                      if row['field']:
+                          chosen=next((i for i,x in enumerate(choices) if x['field']==row['field']),0)
+                      else:
+                          chosen=min(range(len(choices)),key=lambda i:abs(choices[i]['offset']-row['offset']))
+                      pair=choices.pop(chosen)
+                      outcomes['same_function_shape_and_instruction']+=1
+                      pair_offsets[pair['offset']-row['offset']]+=1
+                      if row['field'] and pair['field']:
+                          both_named+=1
+                          same_field+=row['field']==pair['field']
+                  else:
+                      unresolved.append(row)
+              pool=Counter((row['context'],row['operation'],row['field'])
+                           for choices in rest.values() for row in choices if row['field'])
+              remaining=[]
+              for row in unresolved:
+                  key=(row['context'],row['operation'],row['field'])
+                  if row['field'] and pool[key]:
+                      pool[key]-=1
+                      outcomes['same_instruction_context_and_source_field']+=1
+                  else:
+                      remaining.append(row)
+              return {'pair_counts':outcomes,'whole_function_pairs_with_two_source_descriptors':both_named,
+                      'whole_function_pairs_with_identical_source_descriptor':same_field,
+                      'relative_field_offset_deltas':pair_offsets.most_common(12),
+                      'unpaired_reference_count':len(remaining),
+                      'unpaired_reference_sample':[{k:(hex(v) if k in {'caller','ip','target'} else v)
+                                                    for k,v in row.items() if k not in {'shape','context'}}
+                                                   for row in remaining[:25]]}
+          
+          
+          def inventory(block,fields,refs,callers):
+              readable=re.findall(rb'[ -~]{20,}',block)
+              return {'block_sha256':digest(block),'source_descriptors':len(fields),
+                      'source_descriptor_unique_values':len(set(fields.values())),
+                      'path_family_counts':Counter(x[0].split('/')[1] for x in fields.values() if len(x[0].split('/'))>1),
+                      'references':len(refs),'functions_with_references':callers,
+                      'references_into_source_descriptors':sum(bool(row['field']) for row in refs),
+                      'operations':Counter(row['operation'] for row in refs),
+                      'readable_fragments':len(readable)}
+
+          def target_types(pe,refs):
+              kinds=Counter()
+              samples={}
+              for row in refs:
+                  t=row['target']; data=pe.get_data(t,32)
+                  if row['field']:
+                      label='source_location_descriptor'
+                  else:
+                      relative=[]
+                      if len(data)==32:
+                          for value, in struct.iter_unpack('<i',data):
+                              section=pe.get_section_by_rva(t+value)
+                              relative.append(section is not None and bool(section.Characteristics & 0x20000000))
+                      candidate=pe.get_section_by_rva(int.from_bytes(data[:8],'little')-pe.OPTIONAL_HEADER.ImageBase) if len(data)>=8 else None
+                      if sum(relative)>=6:
+                          label='relative_offsets_into_code'
+                      elif candidate:
+                          label='starts_with_image_pointer'
+                      elif re.match(rb'[ -~]{8,}',data):
+                          label='starts_with_readable_text'
+                      else:
+                          label='other'
+                  kinds[label]+=1
+                  if label not in samples:
+                      samples[label]={'target':hex(t),'first_16_hex':data[:16].hex()}
+              return {'counts':kinds,'samples':samples}
+
+          published, pub_info = info(Path('published-native.exe').read_bytes())
+          rebuilt, build_info = info(Path('rebuilt-native.exe').read_bytes())
+          assert pub_info['sha256'] == '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'
+          pub_payload, pub_images = payloads(published)
+          build_payload, build_images = payloads(rebuilt)
+          expected = {'dll:D3D12Core.dll', 'dll:suspect_native.dll', 'exe helper', 'license text'}
+          assert expected <= pub_payload.keys() and expected <= build_payload.keys()
+          left=pub_images['dll:suspect_native.dll'][0]
+          right=build_images['dll:suspect_native.dll'][0]
+          a,af=unpack_at(left,PUB)
+          b,bf=unpack_at(right,REB)
+          print('Examining every recorded reference to each block',flush=True)
+          left_refs,lc=visit(left,PUB,af)
+          right_refs,rc=visit(right,REB,bf)
+          ax,bx=Counter(af.values()),Counter(bf.values())
+          shared=ax & bx
+          first=(-PUB)%8
+          field_rows=[]
+          for off in range(first,BLOCK-7,8):
+              lval,rval=struct.unpack_from('<Q',a,off)[0],struct.unpack_from('<Q',b,off)[0]
+              if lval==rval:
+                  field_rows.append('equal')
+                  continue
+              lsect=left.get_section_by_rva(lval-left.OPTIONAL_HEADER.ImageBase) if lval >= left.OPTIONAL_HEADER.ImageBase else None
+              rsect=right.get_section_by_rva(rval-right.OPTIONAL_HEADER.ImageBase) if rval >= right.OPTIONAL_HEADER.ImageBase else None
+              field_rows.append('pointer_to_same_section' if lsect and rsect and lsect.Name==rsect.Name else 'different')
+          report=json.dumps({'published_exe':pub_info,'rebuilt_exe':build_info,
+              'block_bytes':BLOCK,'published_rva':hex(PUB),'rebuilt_rva':hex(REB),
+              'published':inventory(a,af,left_refs,lc),'rebuilt':inventory(b,bf,right_refs,rc),
+              'exact_bytes_same_offset':sum(x==y for x,y in zip(a,b)),
+              'aligned_64_bit_field_counts':Counter(field_rows),
+              'source_descriptor_value_matches_ignoring_position':sum(shared.values()),
+              'published_source_descriptor_values_without_pair':list((ax-bx).items())[:25],
+              'rebuilt_source_descriptor_values_without_pair':list((bx-ax).items())[:25],
+              'target_types':{'published':target_types(left,left_refs),'rebuilt':target_types(right,right_refs)},
+              'ref_match':ref_match(left_refs,right_refs)},indent=2,ensure_ascii=True)
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as summary:
+              summary.write('~~~json\n'+report+'\n~~~\n')
+          '@ | Set-Content compare.py -Encoding utf8
+          python -I -m py_compile compare.py
+          $base = 'https://github.com/DKSus17/Suspect/releases/download/v3.2.0'
+          Invoke-WebRequest "$base/Suspect-Native-3.2.0-source.zip" -OutFile native-source.zip
+          if ((Get-FileHash native-source.zip).Hash -ne 'cedc54df0b01de271f3ba18be1d8d66fabd0bb3e47513d67002268d6736f15a9') { throw 'Wrong source archive hash' }
+          Invoke-WebRequest "$base/Suspect-Native-3.2.0.exe" -OutFile published-native.exe
+          if ((Get-FileHash published-native.exe).Hash -ne '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6') { throw 'Published file differs from installed reference' }
+          Expand-Archive native-source.zip native-source
+          $source = @(Get-ChildItem native-source -Directory)
+          if ($source.Count -ne 1) { throw 'Expected one source directory' }
+          $manifest = Get-ChildItem $source[0].FullName -Recurse -Filter Cargo.toml -File | Where-Object { $_.FullName -match '[\\/]apps[\\/]suspect[\\/]Cargo.toml$' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $manifest) { throw 'Native app manifest missing' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          import hashlib, zlib, zipfile
+          from pathlib import Path
+          import pefile
+          import capstone
+          p=pefile.PE('published-native.exe',fast_load=True)
+          r=next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+          out=Path('sdk'); out.mkdir()
+          for offset, length, name, wanted in [(15927817,2034603,'D3D12Core.dll','70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0'),(17962420,5278,'microsoft-d3d12-license.txt','1078bb11f0a92e2d3887cc2093fcc5e049f80b564fbff965bf390bebb0c55247')]:
+              data=zlib.decompress(r[offset:offset+length],-15)
+              assert hashlib.sha256(data).hexdigest()==wanted
+              (out/name).write_bytes(data)
+          with zipfile.ZipFile('native-source.zip') as z:
+              Path('source-commit.txt').write_bytes(z.comment)
+          '@ | Set-Content sdk.py -Encoding utf8
+          python -I sdk.py
+          $sdk = (Resolve-Path sdk).Path
+          $sig = Get-AuthenticodeSignature (Join-Path $sdk D3D12Core.dll)
+          "Reused third-party D3D12Core.dll as a fixed build input: signature=$($sig.Status); signer=$($sig.SignerCertificate.Subject)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'Microsoft SDK signature verification failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ toolchain not found' }
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'suspect-vcvars.cmd'
+          @('@echo off', ('call "{0}" -vcvars_ver=14.44' -f $vcvars), 'if errorlevel 1 exit /b 1', 'set') | Set-Content $batch -Encoding ascii
+          foreach ($line in (& cmd.exe /d /c $batch)) {
+            if ($line -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
+          }
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          $version = (Get-Item -LiteralPath $linker).VersionInfo
+          if ($version.FileMajorPart -ne 14 -or $version.FileMinorPart -ne 44) { throw "Expected MSVC linker 14.44, got $($version.FileVersion)" }
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linker
+          "Selected MSVC linker: $($version.FileVersion)" >> $env:GITHUB_STEP_SUMMARY
+          $env:SUSPECT_NATIVE_BUILD = '3.2.0'
+          $env:SUSPECT_NATIVE_BUILD_ID = '3.2.0'
+          $commit = (Get-Content source-commit.txt -Raw).Trim()
+          if ($commit -match '^[0-9a-f]{40}$') { $env:SUSPECT_NATIVE_COMMIT = $commit }
+          $env:SUSPECT_NATIVE_D3D12_DIR = $sdk
+          $env:SUSPECT_NATIVE_NATIVE_DIR = Join-Path $source[0].FullName 'native/target/release'
+          @'
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          paths=[root/'locales'/'en.json',root/'native'/'truekeys'/'config'/'truekeys.ini',root/'native'/'truekeys'/'data'/'actions.tsv']
+          paths.extend(p for p in (root/'shaders'/'replace').rglob('*') if p.suffix in ('.interface','.views','.hlsl','.hlsli') and p.is_file())
+          report=[]
+          for path in paths:
+              data=path.read_bytes()
+              changed=data.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n')
+              if changed!=data:
+                  path.write_bytes(changed)
+                  report.append((str(path.relative_to(root)),len(data),len(changed)))
+          print('Matched Windows source text: '+str(report[:8])+'; total changed files: '+str(len(report)))
+          '@ | Set-Content prepare-text.py -Encoding utf8
+          python -I prepare-text.py $source[0].FullName
+          $root = $source[0].FullName
+          $drive = [char[]]'QOJKLRUVWTIGHMNPSXYZ' | Where-Object { -not [IO.Directory]::Exists("${_}:\") } | Select-Object -First 1
+          if (-not $drive) { throw 'No free drive letter' }
+          subst "${drive}:" $root
+          $mapped = "${drive}:\"
+          $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustRoot = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=/source/suspect-native","--remap-path-prefix=$mapped=/source/suspect-native","--remap-path-prefix=$cargoRoot=/cargo","--remap-path-prefix=$rustRoot=/rustup",'-C','link-arg=/PDBALTPATH:%_PDB%') -join [char]31
+          Push-Location (Join-Path $mapped native)
+          try { cargo build --locked --release -p suspect-native-maker } finally { Pop-Location }
+          $here = $PWD.Path
+          Push-Location $mapped
+          try {
+            rustc -vV
+            cargo -V
+            $meta = cargo metadata --locked --no-deps --format-version 1 --manifest-path $manifest.FullName | ConvertFrom-Json
+            $app = $meta.packages | Where-Object { $_.manifest_path -eq $manifest.FullName }
+            $bin = $app.targets | Where-Object { $_.kind -contains 'bin' -and $_.name -match 'suspect' } | Select-Object -First 1
+            if (-not $bin) { throw 'Native binary target missing' }
+            cargo build --locked --release -p suspect-native --bin $bin.name
+            $artifact = Join-Path $meta.target_directory "release/$($bin.name).exe"
+            Copy-Item -LiteralPath $artifact -Destination (Join-Path $here 'rebuilt-native.exe')
+          } finally { Pop-Location; subst "${drive}:" /d }
+      - name: Compare PE sections, imports, and embedded payloads without running either executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          python -I compare.py
