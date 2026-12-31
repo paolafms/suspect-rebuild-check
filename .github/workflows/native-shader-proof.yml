@@ -1,0 +1,58 @@
+name: Validate shader containers and native window patch
+on:
+  push:
+    paths: ['.github/workflows/native-shader-proof.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          set -eu
+          pip -q install pefile==2024.8.26
+          for v in 3.2.0 3.3.0; do curl -fsSL "https://github.com/DKSus17/Suspect/releases/download/v$v/Suspect-Native-$v.exe" -o "$v.exe"; done
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib,re,struct,pefile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          def examine(v,expected):
+              data=Path(v+'.exe').read_bytes(); h=hashlib.sha256(data).hexdigest();print(v,len(data),h);assert h==expected
+              images=[]
+              for m in re.finditer(b'MZ',data):
+                  pos=m.start()
+                  if pos+64>len(data):continue
+                  hdr=pos+int.from_bytes(data[pos+60:pos+64],'little')
+                  if data[hdr:hdr+4]!=bytes([80,69,0,0]):continue
+                  try:
+                      pe=pefile.PE(data=data[pos:],fast_load=True);pe.parse_data_directories(directories=[1,13,0]); end=max(s.PointerToRawData+s.SizeOfRawData for s in pe.sections); assert end<=len(data)-pos
+                  except Exception:continue
+                  name=getattr(getattr(pe,'DIRECTORY_ENTRY_EXPORT',None),'name',None); sections=[s.Name.rstrip(bytes([0])).decode(errors='replace') for s in pe.sections];imp=set()
+                  for table in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT'):
+                      for d in getattr(pe,table,[]):
+                          for f in d.imports:imp.add(d.dll.decode().lower()+'!'+(f.name.decode(errors='replace') if f.name else str(f.ordinal)))
+                  print('IMAGE',hex(pos),name,end,hashlib.sha256(data[pos:pos+end]).hexdigest(),sections);images.append(imp)
+              strings=re.findall(rb'[ -~]{6,}',data)+[s.replace(bytes([0]),b'') for s in re.findall(rb'(?:[ -~]\x00){6,}',data)]
+              hosts=set(); indicators=set()
+              for s in strings:
+                  for d in re.findall(rb'https?://([A-Za-z0-9.-]+)',s,re.I):hosts.add(d.decode().lower())
+                  for k in (b'powershell.exe',b'cmd.exe',b'schtasks',b'currentversion\\run',b'lsass.exe',b'cryptunprotectdata',b'writeprocessmemory',b'createremotethread',b'winhttp',b'drivers\\etc\\hosts'):
+                      if k in s.lower():indicators.add(k.decode())
+              return images,hosts,indicators
+          for v,h in [('3.2.0','3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'),('3.3.0','905bcffc4dbf102394355ea9926307c739a17a6edca9906655968bff7f45b5d1')]:assert hashlib.sha256(Path(v+'.exe').read_bytes()).hexdigest()==h
+          import zlib
+          print('~~~')
+          import io,urllib.request,zipfile,collections
+          for v,off,n in [('3.2.0',17997599,7931178),('3.3.0',19435495,13495274)]:
+              p=pefile.PE(v+'.exe',fast_load=True);r=next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'));out=zlib.decompress(r[off:off+n],-15);ends=0; gaps=0;count=0;parts=collections.Counter()
+              for m in re.finditer(b'DXBC',out):
+                  i=m.start()
+                  if i<ends or i+32>len(out):continue
+                  ver,sz,num=struct.unpack_from('<III',out,i+20)
+                  if ver!=1 or num>100 or sz<32+num*4 or i+sz>len(out):continue
+                  offs=struct.unpack_from('<'+'I'*num,out,i+32)
+                  if not all(o>=32+num*4 and o+8<=sz and o+8+int.from_bytes(out[i+o+4:i+o+8],'little')<=sz for o in offs):continue
+                  gaps+=i-ends;ends=i+sz;count+=1;parts.update(out[i+o:i+o+4] for o in offs)
+              print('DXBC',v,'containers',count,'total',len(out),'bytes outside',gaps+len(out)-ends,'chunks',parts)
+              if v=='3.3.0':
+                  z=zipfile.ZipFile(io.BytesIO(urllib.request.urlopen('https://codeload.github.com/DKSus17/Suspect/zip/refs/tags/v'+v).read()));f=next(f for f in z.namelist() if f.endswith('/native/features.patch'));lines=z.read(f).decode(errors='replace').splitlines();j=next(j for j,s in enumerate(lines) if 'WindowFromPoint(at)' in s);print('PATCH',next(s for s in reversed(lines[:j]) if s.startswith('diff --git')));print('\n'.join(lines[j-30:j+12]))
+          PY
