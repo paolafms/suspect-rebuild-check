@@ -74,14 +74,14 @@ jobs:
           if [[ "$activity" != */* ]]; then
             activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$app" | tail -1 | tr -d '\r')
           fi
-          adb shell am start -W -n "$activity"
+          adb logcat -v brief > android.log 2>&1 &
+          timeout 15 adb shell am start -n "$activity" || true
           sleep 65
-          adb shell dumpsys activity activities | grep -iE 'resumed|topResumed' | tail -12 || true
+          timeout 10 adb shell dumpsys activity activities | grep -iE 'resumed|topResumed' | tail -12 || true
           adb shell pidof "$app" || true
-          adb shell dumpsys package "$app" | grep -E 'versionName|versionCode' || true
-          adb shell cmd appops get "$app" REQUEST_INSTALL_PACKAGES
-          adb logcat -d -v brief > android.log
-          adb emu kill || true
+          timeout 10 adb shell dumpsys package "$app" | grep -E 'versionName|versionCode' || true
+          timeout 10 adb shell cmd appops get "$app" REQUEST_INSTALL_PACKAGES || true
+          timeout 8 adb emu kill || true
           SH
           sudo unshare --net bash -c 'ip link set lo up; exec runuser -u "$1" -- env HOME="$2" ANDROID_HOME="$3" bash run.sh' _ "$USER" "$HOME" "$ANDROID_HOME" | tee session.log
       - name: Summarize observations
@@ -115,7 +115,7 @@ jobs:
           PY
             fi
             echo '--- Installer and crash evidence'
-            test ! -f android.log || grep -Ei 'android.intent.action.INSTALL_PACKAGE|packageinstaller|REQUEST_INSTALL_PACKAGES|FATAL EXCEPTION|UnsatisfiedLinkError|com.android.everycine.tv' android.log | cut -c1-260 | sed -n '1,75p'
+            test ! -f android.log || grep -Ei 'android.intent.action.INSTALL_PACKAGE|packageinstaller|REQUEST_INSTALL_PACKAGES|FATAL EXCEPTION|UnsatisfiedLinkError|com.android.everycine.tv|UnknownHostException|https?://'  android.log | cut -c1-260 | sed -n '1,75p'
             echo '--- Emulator diagnostics'
             test ! -f emulator.log || tail -25 emulator.log
             echo '~~~'
