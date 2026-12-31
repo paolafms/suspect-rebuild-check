@@ -1,0 +1,25 @@
+name: Inspect Native GPU offer and UI
+on:
+  push:
+    paths: ['.github/workflows/native-offer-3050.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          set -eu
+          curl -fsSL https://codeload.github.com/DKSus17/Suspect/zip/refs/tags/v3.2.0 -o source.zip
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import zipfile,re
+          with zipfile.ZipFile('source.zip') as z:
+              for p in z.namelist():
+                  if not p.endswith(('.rs','.js','.ts','.tsx','.html','.json','.vue','.svelte')) or 'launcher' not in p.lower(): continue
+                  lines=z.read(p).decode('utf8','replace').splitlines()
+                  hits=[i for i,l in enumerate(lines) if re.search(r'no_gpu|native_update|native\.offered|offered:|3050|[Ii]nstall Native|[Ii]nstalar Native',l)]
+                  if not hits: continue
+                  print(p,'~~~'); keep=set()
+                  for i in hits: keep.update(range(max(0,i-10),min(len(lines),i+14)))
+                  for i in sorted(keep): print(i+1,lines[i][:750])
+                  print('~~~')
+          PY
