@@ -1,0 +1,538 @@
+name: Inspect remaining Native 3.2.0 rdata
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-320-rdata-remaining.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 65
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Verify official source and build with the locked dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import hashlib
+          import json
+          import os
+          import re
+          import struct
+          import zipfile
+          import zlib
+          import zipfile
+          from pathlib import Path
+          
+          import pefile
+          
+          
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def info(data):
+              return pefile.PE(data=data), {'sha256': digest(data)}
+          
+          def payloads(p):
+              blob = next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+              view = memoryview(blob)
+              at = 0
+              found = {}
+              images = {}
+              while at < len(blob)-64:
+                  off=at
+                  at+=1
+                  if blob[off] & 6 == 6:
+                      continue
+                  try:
+                      probe=zlib.decompressobj(-15).decompress(view[off:off+2048],32)
+                      if not (probe.startswith((b'MZ',b'VICPSOS1')) or b'MICROSOFT' in probe.upper()):
+                          continue
+                      d=zlib.decompressobj(-15)
+                      out=d.decompress(view[off:],96*1024**2)
+                      if not d.eof or len(out)<128:
+                          continue
+                      size=len(blob)-off-len(d.unused_data)
+                      if out.startswith(b'MZ'):
+                          obj, stats=info(out)
+                          exp=getattr(obj,'DIRECTORY_ENTRY_EXPORT',None)
+                          name=('dll:'+obj.get_string_at_rva(exp.struct.Name).decode('ascii','replace')) if exp else ('dll' if obj.is_dll() else 'exe helper')
+                          found[name]=dict(offset=off,compressed=size,**stats)
+                          if name.startswith("dll:suspect_native"): images[name]=(obj,stats)
+                      elif probe.startswith(b'VICPSOS1'):
+                          found['pipeline list']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      else:
+                          found['license text']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      at=off+size
+                  except (zlib.error, pefile.PEFormatError, AttributeError, ValueError):
+                      pass
+              return found,images
+          
+          
+          def source_files():
+              with zipfile.ZipFile('native-source.zip') as archive:
+                  for name in archive.namelist():
+                      path = name.split('/', 1)[-1]
+                      suffix = Path(path).suffix.lower()
+                      known = (
+                          suffix == '.ps1'
+                          or (path.startswith('locales/') and suffix == '.json')
+                          or (path.startswith('shaders/replace/') and suffix in {'.interface', '.views'})
+                          or (path.startswith('native/truekeys/') and suffix in {'.ini', '.tsv'})
+                      )
+                      if known:
+                          content = archive.read(name).replace(b'\r\n', b'\n')
+                          if len(content) >= 64:
+                              yield path, content
+          
+          
+          def mark(mask, offset, length):
+              end = min(offset + length, len(mask))
+              if 0 <= offset < end:
+                  mask[offset:end] = b'\x01' * (end - offset)
+          
+          
+          def prepare(pe, payload, sources):
+              section = next(s for s in pe.sections if s.Name.startswith(b'.rdata'))
+              rva = section.VirtualAddress
+              raw = section.get_data()[:section.Misc_VirtualSize]
+              mask = bytearray(len(raw))
+              files = []
+              for name, lf in sources:
+                  for encoding, blob in (('CRLF', lf.replace(b'\n', b'\r\n')), ('LF', lf)):
+                      if encoding == 'CRLF' and blob == lf:
+                          continue
+                      start = 0
+                      while True:
+                          offset = raw.find(blob, start)
+                          if offset < 0:
+                              break
+                          if not all(mask[offset:offset + len(blob)]):
+                              files.append({'path': name, 'line_endings': encoding, 'bytes': len(blob), 'rva': hex(rva + offset)})
+                              mark(mask, offset, len(blob))
+                          start = offset + len(blob)
+              text_bytes = mask.count(1)
+              for record in payload.values():
+                  mark(mask, record['offset'], record['compressed'])
+              other_bytes = mask.count(1) - text_bytes
+              normalized = bytearray(raw)
+              relocations = 0
+              for table in getattr(pe, 'DIRECTORY_ENTRY_BASERELOC', []):
+                  for entry in table.entries:
+                      off = entry.rva - rva
+                      if entry.type != 10 or not 0 <= off <= len(raw) - 8 or any(mask[off:off+8]):
+                          continue
+                      destination = struct.unpack_from('<Q', raw, off)[0] - pe.OPTIONAL_HEADER.ImageBase
+                      target = pe.get_section_by_rva(destination)
+                      if target:
+                          normalized[off:off+8] = target.Name
+                          relocations += 1
+              return bytes(normalized), bytes(mask), rva, {
+                  'section_bytes': len(raw), 'masked_text_bytes': text_bytes,
+                  'matched_source_files': len({row['path'] for row in files}),
+                  'masked_compressed_bytes': other_bytes, 'normalized_relocations': relocations,
+                  'matched_file_types': sorted({Path(row['path']).suffix for row in files}),
+              }
+          
+          
+          def compare_direction(first, second):
+              raw, mask, rva, _ = first
+              counterpart, _, _, _ = second
+              residual = []
+              compared = matched = 0
+              min_window = 96
+              for region in re.finditer(rb'\x00+', mask):
+                  start, stop = region.span()
+                  compared += stop - start
+                  offset = start
+                  while offset < stop:
+                      end = min(offset + 768, stop)
+                      block = raw[offset:end]
+                      if block in counterpart:
+                          matched += len(block)
+                      else:
+                          for pos in range(offset, end, min_window):
+                              cell = raw[pos:min(pos + min_window, end)]
+                              if cell in counterpart:
+                                  matched += len(cell)
+                              elif residual and residual[-1][1] == pos:
+                                  residual[-1] = (residual[-1][0], pos + len(cell))
+                              else:
+                                  residual.append((pos, pos + len(cell)))
+                      offset = end
+              biggest = []
+              for a,b in sorted(residual, key=lambda span: span[1]-span[0], reverse=True)[:12]:
+                  block = raw[a:b]
+                  readable = re.findall(rb'[ -~]{14,}', block)
+                  text_only = [s[:115].decode('ascii') for s in readable if s not in counterpart]
+                  biggest.append({'rva': hex(rva+a), 'bytes': b-a, 'sha256': digest(block),
+                                  'text_fragments_without_exact_match': text_only[:4]})
+              return {'bytes_tested': compared, 'bytes_in_windows_found_elsewhere': matched,
+                      'residual_window_bytes': compared-matched, 'residual_ranges': len(residual),
+                      'largest_residual_ranges': biggest, 'ranges': residual,
+                      'note': 'Missing windows can mix matching bytes with altered layout, constants or fragments. Counts do not establish extra executable code.'}
+          
+          
+          from bisect import bisect_left, bisect_right
+          from collections import Counter, defaultdict
+          import capstone
+          
+          
+          def exception_records(pe):
+              return [(int(e.struct.BeginAddress), int(e.struct.EndAddress),
+                       int(getattr(e.struct, 'UnwindData', getattr(e.struct, 'UnwindInfoAddress', 0))))
+                      for e in getattr(pe, 'DIRECTORY_ENTRY_EXCEPTION', [])
+                      if e.struct.EndAddress > e.struct.BeginAddress]
+          
+          
+          def pair_ranges(a, b, ar, br, left, right):
+              left_raw, _, left_base, _ = a
+              right_raw, _, right_base, _ = b
+              lu = sorted(u-left_base for _, _, u in exception_records(left))
+              ru = sorted(u-right_base for _, _, u in exception_records(right))
+              sizes = defaultdict(list)
+              for start, end in br:
+                  sizes[end-start].append(start)
+              paired = []
+              used = set()
+              all_bytes = 0
+              for start,end in sorted(ar, key=lambda row: row[0]-row[1]):
+                  length = end-start
+                  starts = sizes[length]
+                  expected = left_base+start-right_base
+                  slot = bisect_left(starts,expected)
+                  options = [p for p in starts[max(0,slot-4):slot+4]
+                             if p not in used and abs(p-expected) <= 0x20000]
+                  if not options or length < 96:
+                      continue
+                  blob = left_raw[start:end]
+                  words = lambda buf: (word[0] for word in struct.iter_unpack('<I', buf[:len(buf)//4*4]))
+                  left_words = list(words(blob))
+                  def score(p):
+                      return sum(x == y for x,y in zip(left_words,words(right_raw[p:p+length])))
+                  p = max(options,key=lambda p: (score(p),-abs(p-expected)))
+                  same_words = score(p)
+                  left_unwind = bisect_left(lu,end)-bisect_left(lu,start)
+                  right_unwind = bisect_left(ru,p+length)-bisect_left(ru,p)
+                  if same_words * 2 < len(left_words) and not (left_unwind >= 2 and right_unwind >= 2 and abs(left_unwind-right_unwind) <= max(2,left_unwind//10)):
+                      continue
+                  used.add(p)
+                  all_bytes += length
+                  right_blob = right_raw[p:p+length]
+                  paired.append((start,end,{'published_rva':hex(left_base+start),'rebuilt_rva':hex(right_base+p),
+                                            'bytes':length,'matching_normalized_bytes':sum(x==y for x,y in zip(blob,right_blob)),
+                                            'equal_aligned_32_bit_fields':same_words,'aligned_32_bit_fields':len(left_words),
+                                            'unwind_references':[left_unwind,right_unwind]}))
+              return paired,all_bytes
+          
+          
+          def trace_references(pe, base, ranges):
+              starts = [base+s for s,_ in ranges]
+              ends = [base+e for _,e in ranges]
+              hits = defaultdict(lambda: {'counts':Counter(), 'examples':defaultdict(list)})
+              def add(kind,target,source):
+                  idx = bisect_right(starts,target)-1
+                  if idx < 0 or target >= ends[idx]:
+                      return
+                  h = hits[idx]
+                  h['counts'][kind] += 1
+                  if len(h['examples'][kind]) < 4:
+                      h['examples'][kind].append([hex(source),hex(target)])
+              records = exception_records(pe)
+              for start,end,unwind in records:
+                  add('exception_unwind',unwind,start)
+              image_base = pe.OPTIONAL_HEADER.ImageBase
+              for block in getattr(pe,'DIRECTORY_ENTRY_BASERELOC',[]):
+                  for entry in block.entries:
+                      if entry.type == 10:
+                          target=pe.get_qword_at_rva(entry.rva)
+                          if target is not None:
+                              add('relocated_pointer',target-image_base,entry.rva)
+              engine=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
+              rip=re.compile(r'\[rip(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\]')
+              for start,end,_ in records:
+                  for address,size,mnemonic,operands in engine.disasm_lite(pe.get_data(start,end-start),start):
+                      for match in rip.finditer(operands):
+                          sign,n = match.groups()
+                          delta = int(n,0) if n else 0
+                          add('instruction_rip_relative',address+size+(-delta if sign=='-' else delta),address)
+              return hits
+          
+          
+          def classify(a,b,ar,br,left,right):
+              raw,_,base,_=a
+              paired, paired_bytes = pair_ranges(a,b,ar,br,left,right)
+              paired_spans={(s,e) for s,e,_ in paired}
+              remaining=sorted(set(ar)-paired_spans)
+              hits=trace_references(left,base,remaining)
+              totals=Counter()
+              for h in hits.values():
+                  totals.update(h['counts'])
+              def describe(idx):
+                  s,e=remaining[idx]
+                  block=raw[s:e]
+                  h=hits.get(idx,{'counts':{},'examples':{}})
+                  counterpart=b[0]
+                  strings=re.findall(rb'[ -~]{18,}',block)
+                  unmatched=[x[:100].decode('ascii') for x in strings if x not in counterpart]
+                  return {'rva':hex(base+s),'bytes':e-s,'references':h['counts'],
+                          'reference_examples':h['examples'],'unmatched_text_examples':unmatched[:3]}
+              largest=sorted(range(len(remaining)),key=lambda i:remaining[i][0]-remaining[i][1])[:12]
+              focused=sorted(hits,key=lambda i: (hits[i]['counts']['instruction_rip_relative'] == 0,
+                                               remaining[i][0]-remaining[i][1]))[:12]
+              return {'paired_ranges':len(paired),'paired_bytes':paired_bytes,
+                      'largest_pairs':[row for _,_,row in paired[:10]],
+                      'unpaired_candidate_ranges':len(remaining),
+                      'unpaired_candidate_bytes':sum(e-s for s,e in remaining),
+                      'unpaired_ranges_with_static_references':len(hits),
+                      'reference_totals':totals,'largest_unpaired':[describe(i) for i in largest],
+                      'referenced_unpaired_samples':[describe(i) for i in focused],
+                      'scope':'Same-length near-address pairs require field agreement or exception-table evidence. Unpaired windows are candidates, not proof of exclusive content. Instruction references cover PE exception-directory functions.'}
+
+          def index_references(pe,base,length):
+              engine=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
+              addr=re.compile(r'0x[0-9a-f]+')
+              rip=re.compile(r'\[rip(?:\s*([+-])\s*(0x[0-9a-f]+|\d+))?\]')
+              refs=[]
+              for start,end,unwind in exception_records(pe):
+                  ops=list(engine.disasm_lite(pe.get_data(start,end-start),start))
+                  sites=[]
+                  for n,(ip,size,mnemonic,operands) in enumerate(ops):
+                      for item in rip.finditer(operands):
+                          sign,value=item.groups()
+                          delta=int(value,0) if value else 0
+                          target=ip+size+(-delta if sign=='-' else delta)
+                          if base <= target < base+length:
+                              sites.append((n,ip,target,mnemonic))
+                  if sites or base <= unwind < base+length:
+                      shape=digest('\n'.join(m+' '+addr.sub('@',o) for _,_,m,o in ops).encode())
+                      refs.extend(((shape,n,m),ip,target,start) for n,ip,target,m in sites)
+                      if base <= unwind < base+length:
+                          refs.append(((shape,-1,'unwind'),start,unwind,start))
+              return refs
+          
+          
+          def scan_remaining(a,b,ar,br,left,right,component):
+              normalized,_,base,_=a
+              rnormalized,_,rbase,_=b
+              pairs,pair_bytes=pair_ranges(a,b,ar,br,left,right)
+              paired={(s,e) for s,e,_ in pairs}
+              skipped=0
+              remaining=[]
+              for s,e in ar:
+                  if (s,e) in paired:
+                      continue
+                  if component=='dll:suspect_native.dll':
+                      lo,hi=0x19db561-base,0x19db561+62208-base
+                      skipped+=max(0,min(e,hi)-max(s,lo))
+                  else:
+                      lo=hi=s
+                  if max(s,lo)>=min(e,hi):
+                      remaining.append((s,e))
+                  else:
+                      if s<lo: remaining.append((s,lo))
+                      if hi<e: remaining.append((hi,e))
+              starts=[base+s for s,_ in remaining]
+              ends=[base+e for _,e in remaining]
+              hits=defaultdict(list)
+              left_refs=index_references(left,base,len(normalized))
+              right_refs=index_references(right,rbase,len(rnormalized))
+              candidates=defaultdict(set)
+              for key,_,target,_ in right_refs:
+                  candidates[key].add(target)
+              for key,ip,target,caller in left_refs:
+                  i=bisect_right(starts,target)-1
+                  if i>=0 and target<ends[i]:
+                      hits[i].append((key,ip,target,caller))
+              source_chunks=[]
+              with zipfile.ZipFile('native-source.zip') as archive:
+                  for item in archive.infolist():
+                      if 0<item.file_size<=1024*1024 and Path(item.filename).suffix.lower() in {'.rs','.h','.cpp','.c','.ps1','.json','.toml','.md','.ini','.tsv','.txt'}:
+                          source_chunks.append(archive.read(item))
+              source=b'\x00'.join(source_chunks)
+              raw=next(s.get_data() for s in left.sections if s.Name.startswith(b'.rdata'))[:len(normalized)]
+              full_rebuilt=bytes(right.__data__)
+              classes=Counter(); byte_classes=Counter(); categories=Counter(); unresolved=[]; candidates_text=[]; pe_headers=[]
+              for idx,(s,e) in enumerate(remaining):
+                  refs=hits[idx]
+                  details=Counter()
+                  examples=[]
+                  for key,ip,target,caller in refs:
+                      targets=candidates.get(key,())
+                      if not targets:
+                          label='no_same_shape_reference'
+                      elif key[2]=='unwind':
+                          blob=left.get_data(target,4)
+                          label='unwind_header_matches' if any(right.get_data(t,4)==blob for t in targets) else 'unwind_header_differs'
+                      else:
+                          blob=left.get_data(target,16)
+                          label='same_16_bytes_at_corresponding_reference' if len(blob)==16 and any(right.get_data(t,16)==blob for t in targets) else 'corresponding_instruction_different_data'
+                      details[label]+=1
+                      categories[label]+=1
+                      if len(examples)<4:
+                          examples.append({'type':label,'instruction_or_function':hex(ip),'data_rva':hex(target),'candidate_data_rvas':[hex(t) for t in sorted(targets)[:4]]})
+                  if not refs:
+                      category='no_direct_refs_seen'
+                  elif not (details['no_same_shape_reference'] or details['unwind_header_differs'] or details['corresponding_instruction_different_data']):
+                      category='all_observed_refs_have_matching_data_or_unwind_header'
+                  elif details['same_16_bytes_at_corresponding_reference'] or details['unwind_header_matches']:
+                      category='some_observed_refs_have_matching_data_or_unwind_header'
+                  elif details['no_same_shape_reference']==len(refs):
+                      category='no_matching_reference_shape'
+                  else:
+                      category='corresponding_refs_but_different_data_or_header'
+                  classes[category]+=1; byte_classes[category]+=e-s
+                  for marker in re.finditer(b'MZ',raw[s:e]):
+                      offset=s+marker.start()
+                      if offset+64>len(raw): continue
+                      nt=struct.unpack_from('<I',raw,offset+60)[0]
+                      if 64<=nt<=4096 and raw[offset+nt:offset+nt+4]==b'PE\x00\x00':
+                          pe_headers.append(hex(base+offset))
+                  for item in re.finditer(rb'[ -~]{24,}',raw[s:e]):
+                      text=item.group().strip()
+                      if not re.search(rb'https?://|powershell|\\rust|\.dll\b|\.exe\b|[a-z]:[\\/]|/[a-z]+/',text,re.I): continue
+                      if text in full_rebuilt or text in source: continue
+                      reduced=re.findall(rb'https?://[^\s"\x27<>]+|[A-Za-z_0-9.-]+\.(?:exe|dll|rs|pdb)\b',text,re.I)
+                      new=[term.decode('ascii','replace')[:150] for term in reduced if term not in full_rebuilt and term not in source]
+                      if new and len(candidates_text)<50:
+                          candidates_text.append({'rva':hex(base+s+item.start()),'tokens':new[:5]})
+                  if category!='all_observed_refs_have_matching_data_or_unwind_header':
+                      unresolved.append({'rva':hex(base+s),'bytes':e-s,'category':category,'refs':details,'examples':examples})
+              return {'prior_pair_ranges_skipped':len(pairs),'prior_pair_bytes_skipped':pair_bytes,'known_dll_block_bytes_skipped':skipped,
+                      'examined_ranges':len(remaining),'examined_window_bytes':sum(e-s for s,e in remaining),
+                      'ranges_by_evidence':classes,'window_bytes_by_evidence':byte_classes,'reference_evidence':categories,
+                      'largest_ranges_with_unresolved_fields':sorted(unresolved,key=lambda x:-x['bytes'])[:12],
+                      'new_readable_token_candidates':candidates_text,'valid_uncompressed_pe_header_candidates':pe_headers}
+
+          published, pub_info = info(Path('published-native.exe').read_bytes())
+          rebuilt, build_info = info(Path('rebuilt-native.exe').read_bytes())
+          assert pub_info['sha256'] == '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'
+          pub_payload, pub_images = payloads(published)
+          build_payload, build_images = payloads(rebuilt)
+          expected = {'dll:D3D12Core.dll', 'dll:suspect_native.dll', 'exe helper', 'license text'}
+          assert expected <= pub_payload.keys() and expected <= build_payload.keys()
+          src = list(source_files())
+          assert src
+          out = {'published_exe': pub_info, 'rebuilt_exe': build_info, 'components': {}}
+          for name, left, right, left_payload, right_payload in (
+              ('outer', published, rebuilt, pub_payload, build_payload),
+              ('suspect_native.dll', pub_images['dll:suspect_native.dll'][0], build_images['dll:suspect_native.dll'][0], {}, {}),
+          ):
+              a = prepare(left, left_payload, src)
+              b = prepare(right, right_payload, src)
+              assert a[3]['matched_source_files'] and b[3]['matched_source_files']
+              print(f'Comparing {name}: {a[3]} versus {b[3]}', flush=True)
+              forward=compare_direction(a,b)
+              reverse=compare_direction(b,a)
+              print(f'Tracing static references for {name}', flush=True)
+              provenance=scan_remaining(a,b,forward.pop('ranges'),reverse.pop('ranges'),left,right,name)
+              out['components'][name]={'published':a[3],'rebuilt':b[3],
+                                        'published_against_rebuilt':forward,
+                                        'rebuilt_against_published':reverse,'provenance':provenance}
+          report = json.dumps(out, indent=2, ensure_ascii=True)
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as summary:
+              summary.write('~~~json\n'+report+'\n~~~\n')
+          '@ | Set-Content compare.py -Encoding utf8
+          python -I -m py_compile compare.py
+          $base = 'https://github.com/DKSus17/Suspect/releases/download/v3.2.0'
+          Invoke-WebRequest "$base/Suspect-Native-3.2.0-source.zip" -OutFile native-source.zip
+          if ((Get-FileHash native-source.zip).Hash -ne 'cedc54df0b01de271f3ba18be1d8d66fabd0bb3e47513d67002268d6736f15a9') { throw 'Wrong source archive hash' }
+          Invoke-WebRequest "$base/Suspect-Native-3.2.0.exe" -OutFile published-native.exe
+          if ((Get-FileHash published-native.exe).Hash -ne '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6') { throw 'Published file differs from installed reference' }
+          Expand-Archive native-source.zip native-source
+          $source = @(Get-ChildItem native-source -Directory)
+          if ($source.Count -ne 1) { throw 'Expected one source directory' }
+          $manifest = Get-ChildItem $source[0].FullName -Recurse -Filter Cargo.toml -File | Where-Object { $_.FullName -match '[\\/]apps[\\/]suspect[\\/]Cargo.toml$' } | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $manifest) { throw 'Native app manifest missing' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          import hashlib, zlib, zipfile
+          from pathlib import Path
+          import pefile
+          import capstone
+          p=pefile.PE('published-native.exe',fast_load=True)
+          r=next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+          out=Path('sdk'); out.mkdir()
+          for offset, length, name, wanted in [(15927817,2034603,'D3D12Core.dll','70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0'),(17962420,5278,'microsoft-d3d12-license.txt','1078bb11f0a92e2d3887cc2093fcc5e049f80b564fbff965bf390bebb0c55247')]:
+              data=zlib.decompress(r[offset:offset+length],-15)
+              assert hashlib.sha256(data).hexdigest()==wanted
+              (out/name).write_bytes(data)
+          with zipfile.ZipFile('native-source.zip') as z:
+              Path('source-commit.txt').write_bytes(z.comment)
+          '@ | Set-Content sdk.py -Encoding utf8
+          python -I sdk.py
+          $sdk = (Resolve-Path sdk).Path
+          $sig = Get-AuthenticodeSignature (Join-Path $sdk D3D12Core.dll)
+          "Reused third-party D3D12Core.dll as a fixed build input: signature=$($sig.Status); signer=$($sig.SignerCertificate.Subject)" | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'Microsoft SDK signature verification failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$installation) { throw 'Visual Studio C++ toolchain not found' }
+          $vcvars = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'suspect-vcvars.cmd'
+          @('@echo off', ('call "{0}" -vcvars_ver=14.44' -f $vcvars), 'if errorlevel 1 exit /b 1', 'set') | Set-Content $batch -Encoding ascii
+          foreach ($line in (& cmd.exe /d /c $batch)) {
+            if ($line -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
+          }
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          $version = (Get-Item -LiteralPath $linker).VersionInfo
+          if ($version.FileMajorPart -ne 14 -or $version.FileMinorPart -ne 44) { throw "Expected MSVC linker 14.44, got $($version.FileVersion)" }
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linker
+          "Selected MSVC linker: $($version.FileVersion)" >> $env:GITHUB_STEP_SUMMARY
+          $env:SUSPECT_NATIVE_BUILD = '3.2.0'
+          $env:SUSPECT_NATIVE_BUILD_ID = '3.2.0'
+          $commit = (Get-Content source-commit.txt -Raw).Trim()
+          if ($commit -match '^[0-9a-f]{40}$') { $env:SUSPECT_NATIVE_COMMIT = $commit }
+          $env:SUSPECT_NATIVE_D3D12_DIR = $sdk
+          $env:SUSPECT_NATIVE_NATIVE_DIR = Join-Path $source[0].FullName 'native/target/release'
+          @'
+          import sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          paths=[root/'locales'/'en.json',root/'native'/'truekeys'/'config'/'truekeys.ini',root/'native'/'truekeys'/'data'/'actions.tsv']
+          paths.extend(p for p in (root/'shaders'/'replace').rglob('*') if p.suffix in ('.interface','.views','.hlsl','.hlsli') and p.is_file())
+          report=[]
+          for path in paths:
+              data=path.read_bytes()
+              changed=data.replace(b'\r\n',b'\n').replace(b'\n',b'\r\n')
+              if changed!=data:
+                  path.write_bytes(changed)
+                  report.append((str(path.relative_to(root)),len(data),len(changed)))
+          print('Matched Windows source text: '+str(report[:8])+'; total changed files: '+str(len(report)))
+          '@ | Set-Content prepare-text.py -Encoding utf8
+          python -I prepare-text.py $source[0].FullName
+          $root = $source[0].FullName
+          $drive = [char[]]'QOJKLRUVWTIGHMNPSXYZ' | Where-Object { -not [IO.Directory]::Exists("${_}:\") } | Select-Object -First 1
+          if (-not $drive) { throw 'No free drive letter' }
+          subst "${drive}:" $root
+          $mapped = "${drive}:\"
+          $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustRoot = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=/source/suspect-native","--remap-path-prefix=$mapped=/source/suspect-native","--remap-path-prefix=$cargoRoot=/cargo","--remap-path-prefix=$rustRoot=/rustup",'-C','link-arg=/PDBALTPATH:%_PDB%') -join [char]31
+          Push-Location (Join-Path $mapped native)
+          try { cargo build --locked --release -p suspect-native-maker } finally { Pop-Location }
+          $here = $PWD.Path
+          Push-Location $mapped
+          try {
+            rustc -vV
+            cargo -V
+            $meta = cargo metadata --locked --no-deps --format-version 1 --manifest-path $manifest.FullName | ConvertFrom-Json
+            $app = $meta.packages | Where-Object { $_.manifest_path -eq $manifest.FullName }
+            $bin = $app.targets | Where-Object { $_.kind -contains 'bin' -and $_.name -match 'suspect' } | Select-Object -First 1
+            if (-not $bin) { throw 'Native binary target missing' }
+            cargo build --locked --release -p suspect-native --bin $bin.name
+            $artifact = Join-Path $meta.target_directory "release/$($bin.name).exe"
+            Copy-Item -LiteralPath $artifact -Destination (Join-Path $here 'rebuilt-native.exe')
+          } finally { Pop-Location; subst "${drive}:" /d }
+      - name: Compare PE sections, imports, and embedded payloads without running either executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          python -I compare.py
