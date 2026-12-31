@@ -146,7 +146,7 @@ jobs:
               return block,descriptors
           
           
-          def visit(pe,base,fields):
+          def visit(pe,base,fields,span=BLOCK):
               engine = capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64)
               refs=[]
               decoded=0
@@ -161,7 +161,7 @@ jobs:
                           sign,value=match.groups()
                           disp=int(value,0) if value else 0
                           target=rva+size+(-disp if sign=='-' else disp)
-                          if base <= target < base+BLOCK:
+                          if base <= target < base+span:
                               hits.append((index,rva,target,mnem))
                   if not hits:
                       continue
@@ -257,6 +257,81 @@ jobs:
                       samples[label]={'target':hex(t),'first_16_hex':data[:16].hex()}
               return {'counts':kinds,'samples':samples}
 
+          def branch_tables(left,right,lrefs,rrefs):
+              by_site=defaultdict(list)
+              def key(row):
+                  return row['shape'],row['instruction_index'],row['operation']
+              for row in rrefs:
+                  by_site[key(row)].append(row)
+              def starts(rows):
+                  return sorted({r['target'] for r in rows})
+              from bisect import bisect_right
+              ls,rs=starts(lrefs),starts(rrefs)
+              counts=Counter(); words=Counter(); example=[]
+              def entries(pe,target,targets):
+                  nxt=bisect_right(targets,target)
+                  size=min((targets[nxt]-target)//4*4 if nxt<len(targets) else 256,256)
+                  result=[]
+                  for disp, in struct.iter_unpack('<i',pe.get_data(target,size//4*4)):
+                      jump=target+disp
+                      s=pe.get_section_by_rva(jump) if jump>=0 else None
+                      if not s or not s.Characteristics & 0x20000000:
+                          break
+                      result.append(jump)
+                  return result
+              for row in lrefs:
+                  opts=by_site[key(row)]
+                  if not opts:
+                      continue
+                  i=min(range(len(opts)),key=lambda i:abs(opts[i]['offset']-row['offset']))
+                  pair=opts.pop(i)
+                  a=entries(left,row['target'],ls); b=entries(right,pair['target'],rs)
+                  if min(len(a),len(b))<3:
+                      length=min(16,len(left.get_data(row['target'],16)),len(right.get_data(pair['target'],16)))
+                      same=left.get_data(row['target'],length)==right.get_data(pair['target'],length)
+                      counts['other_same_first_16_bytes' if same else 'other_diff_first_16_bytes']+=1
+                      if not same and len(example)<8:
+                          example.append({'published_target':hex(row['target']),'rebuilt_target':hex(pair['target']),
+                             'published_prefix':left.get_data(row['target'],16).hex(),'rebuilt_prefix':right.get_data(pair['target'],16).hex()})
+                      continue
+                  counts['branch_table_reference_pairs']+=1
+                  counts['same_number_of_branch_entries' if len(a)==len(b) else 'different_number_of_branch_entries']+=1
+                  aligned=[(x-row['caller'],y-pair['caller']) for x,y in zip(a,b)]
+                  words['compared_entries']+=len(aligned)
+                  equal=sum(x==y for x,y in aligned)
+                  words['equal_destinations_relative_to_caller']+=equal
+                  if equal==len(a)==len(b):
+                      counts['all_destinations_match_relative_to_caller']+=1
+                  rank=lambda t:[sorted(set(t)).index(x) for x in t]
+                  if rank(a)==rank(b):
+                      counts['same_branch_target_order_and_repetition']+=1
+              return {'reference_pair_counts':counts,'entry_counts':words,'other_differing_examples':example}
+          
+          
+          def find_missing(right, left_refs, right_refs):
+              paired=Counter((r['shape'],r['instruction_index'],r['operation']) for r in right_refs)
+              missing=[]
+              for row in left_refs:
+                  k=(row['shape'],row['instruction_index'],row['operation'])
+                  if paired[k]:
+                      paired[k]-=1
+                  else:
+                      missing.append(row)
+              section=right.get_section_by_rva(REB)
+              all_refs,_=visit(right,section.VirtualAddress,{},section.Misc_VirtualSize)
+              results=[]
+              for row in missing:
+                  same=[r for r in all_refs if r['shape']==row['shape'] and r['instruction_index']==row['instruction_index']]
+                  close=[r for r in all_refs if r['context']==row['context'] and r['operation']==row['operation']]
+                  def clean(r):
+                      return {'caller':hex(r['caller']),'instruction':hex(r['ip']),'target':hex(r['target']),
+                              'inside_expected_block':REB<=r['target']<REB+BLOCK,
+                              'target_prefix':right.get_data(r['target'],16).hex()}
+                  results.append({'published_instruction':hex(row['ip']),'published_target':hex(row['target']),
+                                  'same_function_matches':len(same),'same_function_samples':[clean(r) for r in same[:8]],
+                                  'same_local_context_matches':len(close),'same_local_context_samples':[clean(r) for r in close[:8]]})
+              return results
+
           published, pub_info = info(Path('published-native.exe').read_bytes())
           rebuilt, build_info = info(Path('rebuilt-native.exe').read_bytes())
           assert pub_info['sha256'] == '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'
@@ -292,6 +367,8 @@ jobs:
               'published_source_descriptor_values_without_pair':list((ax-bx).items())[:25],
               'rebuilt_source_descriptor_values_without_pair':list((bx-ax).items())[:25],
               'target_types':{'published':target_types(left,left_refs),'rebuilt':target_types(right,right_refs)},
+              'branch_tables':branch_tables(left,right,left_refs,right_refs),
+              'missing_across_all_rdata':find_missing(right,left_refs,right_refs),
               'ref_match':ref_match(left_refs,right_refs)},indent=2,ensure_ascii=True)
           print(report)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as summary:
