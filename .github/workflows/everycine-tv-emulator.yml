@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   observe:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 18
     steps:
       - name: Prepare Android TV and pin the sample
@@ -16,15 +16,18 @@ jobs:
           echo "LAB=$D" >> "$GITHUB_ENV"
           curl -fsSL --proto '=https' https://ota.fsdffv.com/channel-packages/app-9/ec-ows/EC_TV_ec-ows.apk -o "$D/sample.apk"
           echo "55e7a98913772ac8ca9b7bb5b45f4ce9093ae7db063dcc412d01feb973e52668  $D/sample.apk" | sha256sum -c
-          sudo chmod g+rw /dev/kvm
-          sudo usermod -aG kvm "$USER"
+          uname -m
+          if [[ -c /dev/kvm ]]; then
+            sudo chmod g+rw /dev/kvm
+            sudo usermod -aG kvm "$USER"
+          fi
           timeout 55 python3 -m pip install --target "$D/deps" dpkt==1.9.8 || true
           SDK_BIN=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
           test -x "$SDK_BIN"
           export PATH="$(dirname "$SDK_BIN"):$PATH"
           timeout 80 sdkmanager --list > "$D/images.log"
-          IMAGE=$(grep -E 'system-images;android-(34|33|32|31|30);android-tv;x86_64' "$D/images.log" | head -1 | cut -d'|' -f1 | xargs || true)
-          if [[ -z "$IMAGE" ]]; then IMAGE='system-images;android-30;google_apis;x86_64'; fi
+          IMAGE=$(grep -E 'system-images;android-(34|33|32|31|30);android-tv;arm64-v8a' "$D/images.log" | head -1 | cut -d'|' -f1 | xargs || true)
+          if [[ -z "$IMAGE" ]]; then IMAGE='system-images;android-34;google_apis;arm64-v8a'; fi
           echo "Selected: $IMAGE"
           timeout 300 sdkmanager emulator platform-tools "$IMAGE"
           export ANDROID_AVD_HOME="$D/avd"
@@ -53,16 +56,17 @@ jobs:
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_AVD_HOME="$PWD/avd"
           emulator -list-avds
-          emulator -accel-check
+          accel=on
+          emulator -accel-check || accel=off
           ip -brief link
           test -z "$(ip route show default)"
           test -z "$(ip -6 route show default)"
           python3 -u proxy.py >proxy.log 2>&1 &
-          emulator -avd everycine-lab -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -http-proxy http://127.0.0.1:8899 -dns-server 192.0.2.53 -tcpdump traffic.pcap > emulator.log 2>&1 &
+          emulator -avd everycine-lab -accel "$accel" -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -http-proxy http://127.0.0.1:8899 -dns-server 192.0.2.53 -tcpdump traffic.pcap > emulator.log 2>&1 &
           sleep 4
           kill -0 "$!" || { cat emulator.log; exit 1; }
-          timeout 150 adb wait-for-device
-          timeout 150 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
           adb shell getprop ro.product.cpu.abilist
           sleep 20
           cp proxy.log baseline.log
