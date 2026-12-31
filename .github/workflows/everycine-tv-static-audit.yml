@@ -1,0 +1,88 @@
+name: Static audit of EveryCine TV APK
+on:
+  push:
+    paths: ['.github/workflows/everycine-tv-static-audit.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify APK signature and inspect manifest and domain references
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          signer="$(find "$sdk/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          test -n "$signer"
+          python3 -m venv /tmp/ev-audit
+          /tmp/ev-audit/bin/pip -q install androguard==4.1.3
+          curl --fail --silent --show-error --location --max-redirs 3 --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 209715200 --write-out '%{url_effective}\n' --output everycine-tv.apk 'https://ota.fsdffv.com/channel-packages/app-9/ec-ows/EC_TV_ec-ows.apk' > resolved-url.txt
+          sha256sum everycine-tv.apk
+          set +e
+          "$signer" verify --verbose --print-certs everycine-tv.apk > signature.txt 2>&1
+          sig_status=$?
+          set -e
+          printf '%s\n' "$sig_status" > signature-status.txt
+          cat signature.txt
+          cat > audit.py <<'PY'
+          import collections, hashlib, json, os, re, zipfile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from androguard.core.apk import APK
+          from androguard.core.dex import DEX
+          from loguru import logger
+          logger.remove()
+          path=Path('everycine-tv.apk'); blob=path.read_bytes()
+          apk=APK(str(path))
+          root=apk.get_android_manifest_xml()
+          ns='{http://schemas.android.com/apk/res/android}'
+          permission_names=sorted({x for x in apk.get_permissions() if x})
+          application=root.find('application')
+          options={k:application.get(ns+k) for k in ('usesCleartextTraffic','allowBackup','debuggable','networkSecurityConfig','requestLegacyExternalStorage')}
+          components=[]
+          for node in application:
+              kind=node.tag.split('}')[-1]
+              if kind not in ('activity','activity-alias','service','receiver','provider'): continue
+              filters=node.findall('intent-filter')
+              exported=node.get(ns+'exported')
+              if exported=='true' or (exported is None and filters):
+                  components.append({'type':kind,'name':node.get(ns+'name'),'declared_exported':exported,'permission':node.get(ns+'permission'),'actions':sorted({a.get(ns+'name') for f in filters for a in f.findall('action') if a.get(ns+'name')})})
+          url_re=re.compile(rb'(?i)(?:https?|wss?)://(?:[a-z\d.-]+|\[[a-f\d:]+\])(?::\d{1,5})?(?:/[^\s\x00"\x27<>]{0,140})?')
+          host_re=re.compile(rb'(?i)(?<![a-z0-9.-])(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+(?:com|net|org|io|tv|app|xyz|live|cloud|co|cn|vip|top|dev|me|info|cc|br|pro|online|site|ink|icu|fun|click|shop|tech|link|im|us)(?![a-z0-9.-])')
+          addresses=collections.defaultdict(lambda:{'files':set(),'schemes':set(),'paths':set(),'bare':False})
+          indicators=set()
+          labels=re.compile(rb'(?i)REQUEST_INSTALL_PACKAGES|DexClassLoader|InMemoryDexClassLoader|Runtime\.exec|addJavascriptInterface|FirebaseAnalytics|Crashlytics|Adjust|AppsFlyer|Umeng|Bugly|Sentry|INSTALL_PACKAGES|DownloadManager|xclouddi|fsdffv|SYSTEM_ALERT_WINDOW')
+          names=[]
+          with zipfile.ZipFile(path) as z:
+              for e in z.infolist():
+                  if e.is_dir(): continue
+                  names.append(e.filename)
+                  if e.file_size>96*1024*1024: continue
+                  data=z.read(e)
+                  if e.filename.endswith('.dex'):
+                      try: data='\n'.join(DEX(data).get_strings()).encode('utf8',errors='replace')
+                      except Exception: pass
+                  for val in labels.findall(data): indicators.add((e.filename,val.decode('ascii',errors='ignore')))
+                  for m in url_re.finditer(data):
+                      try:
+                          u=urlsplit(m[0].decode('ascii',errors='ignore'))
+                          host=u.hostname
+                          if not host or '.' not in host: continue
+                          d=addresses[host]; d['files'].add(e.filename); d['schemes'].add(u.scheme)
+                          if u.path and len(d['paths'])<5: d['paths'].add('/'+u.path.split('/')[1][:48])
+                      except ValueError: pass
+                  if e.filename.endswith(('.dex','.json','.properties','.js','.so','.xml','.txt')):
+                      for m in host_re.finditer(data):
+                          host=m[0].decode('ascii').lower()
+                          if len(host)>80 or host.split('.')[-2] in ('android','google','kotlin','java','system','name','permission','class'): continue
+                          d=addresses[host]; d['files'].add(e.filename); d['bare']=True
+          domains={h:{'schemes':sorted(d['schemes']),'paths':sorted(d['paths']),'files':sorted(d['files'])[:7]} for h,d in sorted(addresses.items()) if d['schemes']}
+          bare={h:sorted(d['files'])[:5] for h,d in sorted(addresses.items()) if d['bare'] and not d['schemes'] and ('fsdffv' in h or any(not f.endswith('.dex') for f in d['files']))}
+          result={'sha256':hashlib.sha256(blob).hexdigest(),'size':len(blob),'download_host':urlsplit(Path('resolved-url.txt').read_text().strip()).hostname,'package':apk.get_package(),'version_name':apk.get_androidversion_name(),'version_code':apk.get_androidversion_code(),'min_sdk':apk.get_min_sdk_version(),'target_sdk':apk.get_target_sdk_version(),'signature_exit':int(Path('signature-status.txt').read_text()),'signature':Path('signature.txt').read_text().splitlines(),'permissions':permission_names,'application_flags':options,'exported_or_implicitly_exposed':components,'native_libraries':[n for n in names if n.endswith('.so')][:85],'embedded_apks':[n for n in names if n.lower().endswith('.apk')],'indicators':sorted(indicators)[:105],'url_domains':domains,'other_domain_literals':dict(list(bare.items())[:100])}
+          report=json.dumps(result,ensure_ascii=True,indent=2)
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf8') as f: f.write('~~~json\n'+report+'\n~~~\n')
+          PY
+          /tmp/ev-audit/bin/python -I audit.py
