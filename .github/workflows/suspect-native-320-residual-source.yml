@@ -1,0 +1,94 @@
+name: Identify Native 3.2.0 residual source and unwind records
+on:
+  push:
+    paths: ['.github/workflows/suspect-native-320-residual-source.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  trace:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Trace remaining DLL functions and verify embedded text against the source archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $url = 'https://github.com/DKSus17/Suspect/releases/download/v3.2.0'
+          Invoke-WebRequest "$url/Suspect-Native-3.2.0.exe" -OutFile published.exe
+          Invoke-WebRequest "$url/Suspect-Native-3.2.0-source.zip" -OutFile source.zip
+          if ((Get-FileHash published.exe).Hash -ne '3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6') { throw 'Wrong binary' }
+          if ((Get-FileHash source.zip).Hash -ne 'cedc54df0b01de271f3ba18be1d8d66fabd0bb3e47513d67002268d6736f15a9') { throw 'Wrong source' }
+          python -m pip install --disable-pip-version-check pefile==2024.8.26 capstone==5.0.5
+          @'
+          import bisect, hashlib, json, os, re, struct, zipfile, zlib
+          from pathlib import Path
+          import capstone, pefile
+          from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
+          outer=Path('published.exe').read_bytes()
+          pe=pefile.PE(data=outer)
+          raw=next(s.get_data() for s in pe.sections if s.Name.startswith(b'.rdata'))
+          dll=zlib.decompress(raw[2865120:2865120+11429230],-15)
+          assert hashlib.sha256(dll).hexdigest()=='95add6dec8878e9d0d1ec828b75f67a1611b866d23b7ddd764f5c400b7a3774b'
+          p=pefile.PE(data=dll)
+          result={'source_text':[]}
+          sizes={(0xabf3,0xa980),(0x8b59,0x87ff),(0x38e8d,0x38435),(0x1e8,0x1e0),(0x31b,0x313),(0x123,0x11f),(0x65,0x62),(0x29d,0x293),(0x148,0x143)}
+          with zipfile.ZipFile('source.zip') as z:
+              for e in z.infolist():
+                  if e.is_dir() or not 50<=e.file_size<=300000: continue
+                  where='outer' if e.filename.endswith(('.hlsl','.hlsli')) else 'dll'
+                  text=z.read(e)
+                  if b'\0' in text: continue
+                  lf=text.replace(b'\r\n',b'\n'); crlf=lf.replace(b'\n',b'\r\n')
+                  if (len(crlf),len(lf)) in sizes:
+                      result['source_text'].append({'path':e.filename,'lengths':[len(crlf),len(lf)],'crlf_rva_search':[outer.find(crlf),dll.find(crlf)],'lf_search':[outer.find(lf),dll.find(lf)]})
+          entries=sorted([(e.struct.BeginAddress,e.struct.EndAddress,e) for e in p.DIRECTORY_ENTRY_EXCEPTION],key=lambda e:e[:2]); starts=[x[0] for x in entries]
+          targets={0x684060,0xdef420,0xe417a0,0xe44210}
+          imports={x.address-p.OPTIONAL_HEADER.ImageBase:x.name.decode('ascii','replace') for i in p.DIRECTORY_ENTRY_IMPORT for x in i.imports if x.name}
+          decoder=capstone.Cs(capstone.CS_ARCH_X86,capstone.CS_MODE_64); decoder.detail=True
+          def own(pos):
+              ix=bisect.bisect_right(starts,pos)-1
+              return entries[ix] if ix>=0 and pos<entries[ix][1] else None
+          def info(a,b):
+              rows=[]; targets_local=set()
+              for i in decoder.disasm(p.get_data(a,b-a),a):
+                  ann=[]
+                  for o in i.operands:
+                      if o.type==X86_OP_MEM and o.mem.base==X86_REG_RIP:
+                          r=i.address+i.size+o.mem.disp
+                          if r in imports: ann.append(imports[r]); continue
+                          try: s=re.match(rb'[ -~]{10,}',p.get_data(r,110))
+                          except pefile.PEFormatError: s=None
+                          if s: ann.append(s[0].decode('ascii'))
+                      elif o.type==X86_OP_IMM and i.mnemonic=='call': targets_local.add(o.imm)
+                  rows.append(f'{i.address:x}: {i.mnemonic} {i.op_str}'+(' ['+', '.join(ann)+']' if ann else ''))
+              return {'asm':rows[:240],'calls':[hex(t) for t in sorted(targets_local)]}
+          references={hex(t):[] for t in targets}
+          s=next(s for s in p.sections if s.Name.startswith(b'.text')); code=s.get_data(); rva=s.VirtualAddress
+          for m in re.finditer(rb'[\xe8\xe9]',code):
+              off=m.start()
+              if off+5>len(code): continue
+              address=rva+off; dest=address+5+struct.unpack_from('<i',code,off+1)[0]
+              if dest not in targets or len(references[hex(dest)])>=18: continue
+              owner=own(address)
+              if not owner: continue
+              a,b,e=owner
+              ins=next((i for i in decoder.disasm(p.get_data(a,b-a),a) if i.address==address),None)
+              if ins and ins.mnemonic in ('call','jmp'): references[hex(dest)].append([hex(a),hex(address),ins.mnemonic])
+          result['reference_sites']=references
+          result['routines']={}
+          for t in sorted(targets):
+              owner=own(t)
+              if owner:
+                  a,b,e=owner
+                  result['routines'][hex(t)]={'range':[hex(a),hex(b)],'unwind':str(e.unwindinfo)[:1800],**info(a,b)}
+          for name in ('dll','outer'):
+              blob=dll if name=='dll' else outer
+              obj=pefile.PE(data=blob)
+              rs=getattr(obj,'DIRECTORY_ENTRY_RESOURCE',None)
+              result[name+'_resource_ids']=[str(t.name) if t.name else t.id for t in rs.entries] if rs else []
+          text=json.dumps(result,indent=2)
+          print(text)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out: out.write('~~~json\n'+text+'\n~~~\n')
+          '@ | Set-Content trace.py -Encoding utf8
+          python -I trace.py
