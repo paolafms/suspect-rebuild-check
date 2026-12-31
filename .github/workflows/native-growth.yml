@@ -1,0 +1,113 @@
+name: Trace Native growth and window lookup
+on:
+  push:
+    paths: ['.github/workflows/native-growth.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          set -eu
+          pip -q install pefile==2024.8.26
+          for v in 3.2.0 3.3.0; do curl -fsSL "https://github.com/DKSus17/Suspect/releases/download/v$v/Suspect-Native-$v.exe" -o "$v.exe"; done
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib,re,struct,pefile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          def examine(v,expected):
+              data=Path(v+'.exe').read_bytes(); h=hashlib.sha256(data).hexdigest();print(v,len(data),h);assert h==expected
+              images=[]
+              for m in re.finditer(b'MZ',data):
+                  pos=m.start()
+                  if pos+64>len(data):continue
+                  hdr=pos+int.from_bytes(data[pos+60:pos+64],'little')
+                  if data[hdr:hdr+4]!=bytes([80,69,0,0]):continue
+                  try:
+                      pe=pefile.PE(data=data[pos:],fast_load=True);pe.parse_data_directories(directories=[1,13,0]); end=max(s.PointerToRawData+s.SizeOfRawData for s in pe.sections); assert end<=len(data)-pos
+                  except Exception:continue
+                  name=getattr(getattr(pe,'DIRECTORY_ENTRY_EXPORT',None),'name',None); sections=[s.Name.rstrip(bytes([0])).decode(errors='replace') for s in pe.sections];imp=set()
+                  for table in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT'):
+                      for d in getattr(pe,table,[]):
+                          for f in d.imports:imp.add(d.dll.decode().lower()+'!'+(f.name.decode(errors='replace') if f.name else str(f.ordinal)))
+                  print('IMAGE',hex(pos),name,end,hashlib.sha256(data[pos:pos+end]).hexdigest(),sections);images.append(imp)
+              strings=re.findall(rb'[ -~]{6,}',data)+[s.replace(bytes([0]),b'') for s in re.findall(rb'(?:[ -~]\x00){6,}',data)]
+              hosts=set(); indicators=set()
+              for s in strings:
+                  for d in re.findall(rb'https?://([A-Za-z0-9.-]+)',s,re.I):hosts.add(d.decode().lower())
+                  for k in (b'powershell.exe',b'cmd.exe',b'schtasks',b'currentversion\\run',b'lsass.exe',b'cryptunprotectdata',b'writeprocessmemory',b'createremotethread',b'winhttp',b'drivers\\etc\\hosts'):
+                      if k in s.lower():indicators.add(k.decode())
+              return images,hosts,indicators
+          print('~~~');a,ah,ai=examine('3.2.0','3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6');b,bh,bi=examine('3.3.0','905bcffc4dbf102394355ea9926307c739a17a6edca9906655968bff7f45b5d1')
+          print('NEW IMPORTS (whole package)',sorted(set.union(*b)-set.union(*a)));print('NEW HOST STRINGS', sorted(bh-ah));print('INDICATORS BEFORE',sorted(ai),'AFTER',sorted(bi));print('~~~')
+          import zlib
+          def digest(x):return hashlib.sha256(x).hexdigest()
+          def info(out):
+              obj=pefile.PE(data=out,fast_load=True);obj.parse_data_directories(directories=[0,1,13]);imports=set()
+              for t in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT'):
+                  for d in getattr(obj,t,[]):
+                      for f in d.imports: imports.add(d.dll.decode().lower()+'!'+(f.name.decode(errors='replace') if f.name else str(f.ordinal)))
+              hosts=set(x.decode(errors='replace').lower() for x in re.findall(rb'https?://([A-Za-z0-9.-]+)',out,re.I));return obj,dict(sha256=digest(out),size=len(out),imports=imports,hosts=hosts)
+          def payloads(p):
+              blob = next(s.get_data() for s in p.sections if s.Name.startswith(b'.rdata'))
+              view = memoryview(blob)
+              at = 0
+              found = {}
+              images = {}
+              while at < len(blob)-64:
+                  off=at
+                  at+=1
+                  if blob[off] & 6 == 6:
+                      continue
+                  try:
+                      probe=zlib.decompressobj(-15).decompress(view[off:off+2048],32)
+                      if not (probe.startswith((b'MZ',b'VICPSOS1')) or b'MICROSOFT' in probe.upper()):
+                          continue
+                      d=zlib.decompressobj(-15)
+                      out=d.decompress(view[off:],96*1024**2)
+                      if not d.eof or len(out)<128:
+                          continue
+                      size=len(blob)-off-len(d.unused_data)
+                      if out.startswith(b'MZ'):
+                          obj, stats=info(out)
+                          exp=getattr(obj,'DIRECTORY_ENTRY_EXPORT',None)
+                          name=('dll:'+obj.get_string_at_rva(exp.struct.Name).decode('ascii','replace')) if exp else ('dll' if obj.is_dll() else 'exe helper')
+                          found[name]=dict(offset=off,compressed=size,**stats)
+                          if name.startswith("dll:suspect_native"): Path(v+'.dll').write_bytes(out); images[name]=(obj,stats)
+                      elif probe.startswith(b'VICPSOS1'):
+                          found['pipeline list']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      else:
+                          found['license text']=dict(offset=off,compressed=size,size=len(out),sha256=digest(out))
+                      at=off+size
+                  except (zlib.error, pefile.PEFormatError, AttributeError, ValueError):
+                      pass
+              return found,images
+          sets=[]
+          for v in ('3.2.0','3.3.0'):
+              found,_=payloads(pefile.PE(v+'.exe',fast_load=True));sets.append(found);print(v,[(k,s['size'],s['compressed'],s['sha256']) for k,s in found.items()]);assert found
+          for k in sorted(sets[0].keys() | sets[1].keys()):
+              old=sets[0].get(k,{});new=sets[1].get(k,{});print(k,'same hash',old.get('sha256')==new.get('sha256'),'new imports',sorted(new.get('imports',set())-old.get('imports',set())),'new hosts',sorted(new.get('hosts',set())-old.get('hosts',set())))
+          import urllib.request,zipfile,io
+          for v in ('3.2.0','3.3.0'):
+              raw=Path(v+'.exe').read_bytes(); p=pefile.PE(data=raw,fast_load=True); print('sections',v,[(s.Name,s.SizeOfRawData) for s in p.sections]); print('overlay',len(raw)-(p.get_overlay_data_start_offset() or len(raw)))
+              z=zipfile.ZipFile(io.BytesIO(urllib.request.urlopen('https://codeload.github.com/DKSus17/Suspect/zip/refs/tags/v'+v).read()))
+              for f in z.infolist():
+                  if f.file_size>16384 and f.file_size<=len(raw):
+                      data=z.read(f); pos=raw.find(data[:96]);
+                      if pos>=0 and raw.find(data,pos)>=0: print('embedded',v,f.filename,f.file_size)
+                  if f.filename.endswith(('.rs','.cpp','.h','.c')):
+                      lines=z.read(f).decode(errors='replace').splitlines()
+                      for j,line in enumerate(lines):
+                          if 'WindowFromPoint' in line: print('source',f.filename,j+1,' | '.join(lines[max(0,j-6):j+7])[:2000])
+          p=pefile.PE('3.3.0.dll'); base=p.OPTIONAL_HEADER.ImageBase
+          imports={f.address-base:f.name for d in p.DIRECTORY_ENTRY_IMPORT for f in d.imports}; refs=[]
+          for s in p.sections:
+              if not s.Characteristics & 0x20000000:continue
+              data=s.get_data()
+              for m in re.finditer(rb'\xff[\x15\x25]',data):
+                  i=m.start(); r=s.VirtualAddress+i; target=r+6+struct.unpack_from('<i',data,i+2)[0];
+                  if target in imports:refs.append((r,imports[target]))
+          for r,name in refs:
+              if name==b'WindowFromPoint':
+                  fun=next((x.struct for x in p.DIRECTORY_ENTRY_EXCEPTION if x.struct.BeginAddress<=r<x.struct.EndAddress),None); print('caller',hex(r),hex(fun.BeginAddress) if fun else None,[(hex(a),n) for a,n in refs if fun and fun.BeginAddress<=a<fun.EndAddress][:100])
+          PY
