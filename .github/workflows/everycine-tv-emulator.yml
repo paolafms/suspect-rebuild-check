@@ -19,11 +19,14 @@ jobs:
           sudo chmod g+rw /dev/kvm
           sudo usermod -aG kvm "$USER"
           timeout 55 python3 -m pip install --target "$D/deps" dpkt==1.9.8 || true
+          SDK_BIN=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
+          test -x "$SDK_BIN"
+          export PATH="$(dirname "$SDK_BIN"):$PATH"
           timeout 80 sdkmanager --list > "$D/images.log"
           IMAGE=$(grep -E 'system-images;android-(34|33|32|31|30);android-tv;x86_64' "$D/images.log" | head -1 | cut -d'|' -f1 | xargs || true)
           if [[ -z "$IMAGE" ]]; then IMAGE='system-images;android-30;google_apis;x86_64'; fi
           echo "Selected: $IMAGE"
-          timeout 300 sdkmanager "${IMAGE}"
+          timeout 300 sdkmanager emulator platform-tools "$IMAGE"
           echo no | avdmanager create avd -n everycine-lab -k "$IMAGE" --force
       - name: Launch APK with a loopback-only network
         shell: bash
