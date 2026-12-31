@@ -1,0 +1,82 @@
+name: Classify embedded streams and source templates
+on:
+  push:
+    paths: ['.github/workflows/native-stream-map.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          set -eu
+          pip -q install pefile==2024.8.26
+          for v in 3.2.0 3.3.0; do curl -fsSL "https://github.com/DKSus17/Suspect/releases/download/v$v/Suspect-Native-$v.exe" -o "$v.exe"; done
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib,re,struct,pefile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          def examine(v,expected):
+              data=Path(v+'.exe').read_bytes(); h=hashlib.sha256(data).hexdigest();print(v,len(data),h);assert h==expected
+              images=[]
+              for m in re.finditer(b'MZ',data):
+                  pos=m.start()
+                  if pos+64>len(data):continue
+                  hdr=pos+int.from_bytes(data[pos+60:pos+64],'little')
+                  if data[hdr:hdr+4]!=bytes([80,69,0,0]):continue
+                  try:
+                      pe=pefile.PE(data=data[pos:],fast_load=True);pe.parse_data_directories(directories=[1,13,0]); end=max(s.PointerToRawData+s.SizeOfRawData for s in pe.sections); assert end<=len(data)-pos
+                  except Exception:continue
+                  name=getattr(getattr(pe,'DIRECTORY_ENTRY_EXPORT',None),'name',None); sections=[s.Name.rstrip(bytes([0])).decode(errors='replace') for s in pe.sections];imp=set()
+                  for table in ('DIRECTORY_ENTRY_IMPORT','DIRECTORY_ENTRY_DELAY_IMPORT'):
+                      for d in getattr(pe,table,[]):
+                          for f in d.imports:imp.add(d.dll.decode().lower()+'!'+(f.name.decode(errors='replace') if f.name else str(f.ordinal)))
+                  print('IMAGE',hex(pos),name,end,hashlib.sha256(data[pos:pos+end]).hexdigest(),sections);images.append(imp)
+              strings=re.findall(rb'[ -~]{6,}',data)+[s.replace(bytes([0]),b'') for s in re.findall(rb'(?:[ -~]\x00){6,}',data)]
+              hosts=set(); indicators=set()
+              for s in strings:
+                  for d in re.findall(rb'https?://([A-Za-z0-9.-]+)',s,re.I):hosts.add(d.decode().lower())
+                  for k in (b'powershell.exe',b'cmd.exe',b'schtasks',b'currentversion\\run',b'lsass.exe',b'cryptunprotectdata',b'writeprocessmemory',b'createremotethread',b'winhttp',b'drivers\\etc\\hosts'):
+                      if k in s.lower():indicators.add(k.decode())
+              return images,hosts,indicators
+          for v,h in [('3.2.0','3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6'),('3.3.0','905bcffc4dbf102394355ea9926307c739a17a6edca9906655968bff7f45b5d1')]:assert hashlib.sha256(Path(v+'.exe').read_bytes()).hexdigest()==h
+          import zlib
+          print('~~~')
+          import io,zipfile,urllib.request,math,collections
+          for v in ('3.2.0','3.3.0'):
+              p=pefile.PE(v+'.exe',fast_load=True);r=next(s for s in p.sections if s.Name.startswith(b'.rdata'));t=next(s for s in p.sections if s.Name.startswith(b'.text'));d=r.get_data(); text=t.get_data();base=p.OPTIONAL_HEADER.ImageBase;refs={}
+              for m in re.finditer(rb'[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]',text):
+                  i=m.start();k=t.VirtualAddress+i+7+struct.unpack_from('<i',text,i+3)[0]-r.VirtualAddress
+                  if 0<=k<len(d):refs[k]=i
+              for m in re.finditer(rb'[\x00-\xff]{4}\x01\x00\x00\x00',d):
+                  k=int.from_bytes(m.group(),'little')-base-r.VirtualAddress
+                  if 0<=k<len(d):refs.setdefault(k,None)
+              ordered=sorted(refs);print('LARGE REFERENCE GAPS',v)
+              for k,j in sorted(zip(ordered,ordered[1:]),key=lambda s:s[0]-s[1])[:30]:
+                  if j-k<80000:continue
+                  print('GAP',v,k,j-k,d[k:k+32].hex(),d[max(0,k-130):k],d[j:j+60]);
+              z=zipfile.ZipFile(io.BytesIO(urllib.request.urlopen('https://codeload.github.com/DKSus17/Suspect/zip/refs/tags/v'+v).read())); assetmap={}
+              for f in z.infolist():
+                  if f.file_size<1 or f.file_size>150000000:continue
+                  dat=z.read(f)
+                  if f.file_size>=65536:assetmap[hashlib.sha256(dat).digest()]=f.filename
+                  if v=='3.3.0' and b'WindowFromPoint' in dat and b'\x00' not in dat[:2000]:
+                      lines=dat.decode(errors='replace').splitlines();print('SRC',f.filename,[(j+1,s[:180]) for j,s in enumerate(lines) if 'WindowFromPoint' in s][:12])
+              mv=memoryview(d);at=0
+              while at<len(d)-512:
+                  i=at;at+=1
+                  if (d[i]&7) not in (4,5,2,3,0,1):continue
+                  try:
+                      a=zlib.decompressobj(-15);sample=a.decompress(mv[i:i+256],4096)
+                      if a.eof or len(sample)<1:continue
+                      if a.unconsumed_tail:continue
+                      a.decompress(mv[i+256:i+4096],65536)
+                      if a.eof or a.unconsumed_tail:continue
+                      a=zlib.decompressobj(-15);out=a.decompress(mv[i:],160000000)
+                      if not a.eof:continue
+                      n=len(d)-i-len(a.unused_data)
+                      if n<4096:continue
+                      if n>30000:print('STREAM',v,i,n,len(out),out[:44].hex(),repr(out[:60]),assetmap.get(hashlib.sha256(out).digest()),[x[:80] for x in re.findall(rb'[ -~]{9,}',out[:10000])[:4]])
+                      at=i+n
+                  except zlib.error:pass
+          print('~~~')
+          PY
