@@ -1,0 +1,93 @@
+name: EveryCine TV isolated emulator
+on:
+  push:
+    paths: ['.github/workflows/everycine-tv-emulator.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Prepare Android TV and pin the sample
+        shell: bash
+        run: |
+          D=$(mktemp -d)
+          echo "LAB=$D" >> "$GITHUB_ENV"
+          curl -fsSL --proto '=https' https://ota.fsdffv.com/channel-packages/app-9/ec-ows/EC_TV_ec-ows.apk -o "$D/sample.apk"
+          echo "55e7a98913772ac8ca9b7bb5b45f4ce9093ae7db063dcc412d01feb973e52668  $D/sample.apk" | sha256sum -c
+          sudo chmod g+rw /dev/kvm
+          sudo usermod -aG kvm "$USER"
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tshark
+          sdkmanager 'emulator' 'platform-tools' 'system-images;android-34;android-tv;x86_64'
+          echo no | avdmanager create avd -n everycine-lab -k 'system-images;android-34;android-tv;x86_64' --force
+      - name: Launch APK with a loopback-only network
+        shell: bash
+        run: |
+          cd "$LAB"
+          cat > proxy.py <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from urllib.parse import urlsplit
+          import json
+          class Sink(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def reject(self):
+                  target = self.path.split(':')[0] if self.command == 'CONNECT' else urlsplit(self.path).hostname
+                  print(json.dumps({'method': self.command, 'host': target, 'header_names': list(self.headers), 'length': self.headers.get('Content-Length')}), flush=True)
+                  self.send_error(502)
+              do_CONNECT = do_GET = do_POST = do_HEAD = do_PUT = reject
+          ThreadingHTTPServer(('127.0.0.1', 8899), Sink).serve_forever()
+          PY
+          cat > run.sh <<'SH'
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          ip -brief link
+          test -z "$(ip route show default)"
+          test -z "$(ip -6 route show default)"
+          python3 -u proxy.py >proxy.log 2>&1 &
+          emulator -avd everycine-lab -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -http-proxy http://127.0.0.1:8899 -dns-server 192.0.2.53 -tcpdump traffic.pcap > emulator.log 2>&1 &
+          timeout 150 adb wait-for-device
+          timeout 150 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done'
+          adb shell getprop ro.product.cpu.abilist
+          sleep 20
+          cp proxy.log baseline.log
+          adb install sample.apk
+          app=com.android.everycine.tv
+          adb shell cmd appops set "$app" REQUEST_INSTALL_PACKAGES deny
+          adb logcat -c
+          activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER "$app" | tail -1 | tr -d '\r')
+          if [[ "$activity" != */* ]]; then
+            activity=$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$app" | tail -1 | tr -d '\r')
+          fi
+          adb shell am start -W -n "$activity"
+          sleep 65
+          adb shell dumpsys activity activities | grep -iE 'resumed|topResumed' | tail -12 || true
+          adb shell pidof "$app" || true
+          adb shell dumpsys package "$app" | grep -E 'versionName|versionCode' || true
+          adb shell cmd appops get "$app" REQUEST_INSTALL_PACKAGES
+          adb logcat -d -v brief > android.log
+          adb emu kill || true
+          SH
+          sudo unshare --net bash -c 'ip link set lo up; exec runuser -u "$1" -- env HOME="$2" ANDROID_HOME="$3" bash run.sh' _ "$USER" "$HOME" "$ANDROID_HOME" | tee session.log
+      - name: Summarize observations
+        if: always()
+        shell: bash
+        run: |
+          test -d "$LAB" || exit 0
+          cd "$LAB"
+          {
+            echo '### Isolated Android TV startup'
+            echo '~~~text'
+            for f in session.log baseline.log proxy.log; do
+              echo "--- $f"
+              test ! -f "$f" || head -80 "$f"
+            done
+            echo '--- DNS and visible TLS names (all guest traffic)'
+            test ! -f traffic.pcap || tshark -r traffic.pcap -T fields -e dns.qry.name -e tls.handshake.extensions_server_name 2>/dev/null | tr '\t' '\n' | sed '/^$/d' | sort -u | head -80
+            echo '--- Installer and crash evidence'
+            test ! -f android.log || grep -Ei 'android.intent.action.INSTALL_PACKAGE|packageinstaller|REQUEST_INSTALL_PACKAGES|FATAL EXCEPTION|UnsatisfiedLinkError|com.android.everycine.tv' android.log | cut -c1-260 | head -75
+            echo '--- Emulator diagnostics'
+            test ! -f emulator.log || tail -25 emulator.log
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
