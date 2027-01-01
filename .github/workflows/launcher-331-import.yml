@@ -121,8 +121,10 @@ jobs:
             }
           })
           $after=(Get-FileHash $orig).Hash
-          $copies=@($events | Where-Object { $_.Operation -eq 'WriteFile' -and $_.Path -ne $orig -and $_.Path.StartsWith($env:USERPROFILE,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -ExpandProperty Path -Unique | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-Item -LiteralPath $_).Length -eq (Get-Item $orig).Length } | Where-Object { (Get-FileHash -LiteralPath $_).Hash -eq $before })
+          $scanRoots=@($env:LOCALAPPDATA,$env:APPDATA,$PWD.Path)
+          $copies=@(foreach ($root in $scanRoots) { Get-ChildItem -LiteralPath $root -File -Recurse -Filter '0' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $orig -and $_.Length -eq (Get-Item $orig).Length } | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $before } | Select-Object -ExpandProperty FullName })
           $result = [ordered]@{
+            savePaths=@($events | Where-Object { $_.Path -like '*SARC0001*' -or $_.Path -like '*copy-*' } | Select-Object -ExpandProperty Path -Unique | Select-Object -Last 35)
             originalBefore=$before; originalAfter=$after; originalTimeUnchanged=((Get-Item $orig).LastWriteTimeUtc.Ticks -eq $mtime); identicalCopies=$copies
             originalChanges=@($events | Where-Object { $_.Path -like '*AuditPort331*' -and $_.Operation -match 'WriteFile|Rename|Disposition|SetBasic|SetEndOfFile' } | Select-Object Operation,Path,Result)
             exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
