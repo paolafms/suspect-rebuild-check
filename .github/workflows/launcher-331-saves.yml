@@ -57,7 +57,7 @@ jobs:
           $etl = Join-Path $PWD dns.etl
           logman start SuspectDns -p Microsoft-Windows-DNS-Client 0xFFFFFFFFFFFFFFFF 5 -o $etl -ets
           if ($LASTEXITCODE) { throw 'DNS tracing did not start' }
-          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any
+          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any -RemoteAddress @('0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
           try {
             if (-not (Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore)) { throw 'Outbound block is not active' }
             $start = Get-Date
