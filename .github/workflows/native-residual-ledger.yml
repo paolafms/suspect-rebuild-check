@@ -1,0 +1,49 @@
+name: Account for residual Native data
+on:
+  push:
+    paths: ['.github/workflows/native-residual-ledger.yml']
+permissions: {}
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          pip -q install pefile==2024.8.26 pyahocorasick==2.2.0
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib, io, json, re, struct, urllib.request, zipfile, zlib
+          from collections import Counter
+          import ahocorasick, pefile
+          rows=[]
+          for v,sha,offsets in [('3.2.0','3b566c05e225ca0a5ada2d522c352c2d040990ef96137e946d10685195f7faf6',[2865120,14294414,15927817,17997599]),('3.3.0','905bcffc4dbf102394355ea9926307c739a17a6edca9906655968bff7f45b5d1',[3442370,15723837,16730961,16730961,19435495])]:
+              raw=urllib.request.urlopen(f'https://github.com/DKSus17/Suspect/releases/download/v{v}/Suspect-Native-{v}.exe').read();assert hashlib.sha256(raw).hexdigest()==sha
+              p=pefile.PE(data=raw);s=next(s for s in p.sections if s.Name.startswith(b'.rdata'));d=s.get_data();labels=bytearray(len(d));names=['other bytes','identified streams','source text','PE tables','image pointers','printable sequences','zero bytes','full source assets']; z=zipfile.ZipFile(io.BytesIO(urllib.request.urlopen('https://codeload.github.com/DKSus17/Suspect/zip/refs/tags/v'+v).read())); ac=ahocorasick.Automaton();base=p.OPTIONAL_HEADER.ImageBase
+              for off in sorted(set(offsets)):
+                  dec=zlib.decompressobj(-15);out=dec.decompress(d[off:]);assert dec.eof;n=len(d)-off-len(dec.unused_data);labels[off:off+n]=bytes([1])*n
+              for f in z.infolist():
+                  if f.file_size==0 or f.file_size>90000000:continue
+                  b=z.read(f)
+                  if len(b)>=256 and len(b)<=len(d) and d.find(b[:64])>=0:
+                      idx=d.find(b)
+                      if idx>=0 and not any(labels[idx:idx+len(b)]):labels[idx:idx+len(b)]=bytes([7])*len(b)
+                  if f.filename.endswith(('.patch','.json','.toml','.rs','.ini','.txt','.yml','.csv','.ftl')):
+                      for m in re.finditer(rb'"([^"\r\n]{5,1800})"',b):
+                          val=m[1];ac.add_word(val.decode('latin1'),len(val))
+              ac.make_automaton();txt=d.decode('latin1');intervals=[]
+              for end,n in ac.iter(txt):intervals.append((end+1-n,end+1))
+              def mark(a,b,k):
+                  for m in re.finditer(b'\x00+',labels[a:b]):labels[a+m.start():a+m.end()]=bytes([k])*(m.end()-m.start())
+              for a,b in intervals:mark(a,b,2)
+              for directory in p.OPTIONAL_HEADER.DATA_DIRECTORY:
+                  a=directory.VirtualAddress-s.VirtualAddress
+                  if a>=0 and a+directory.Size<=len(d):mark(a,a+directory.Size,3)
+              for i in range(0,len(d)-7,8):
+                  val=struct.unpack_from('<Q',d,i)[0]-base
+                  if 0<val<p.OPTIONAL_HEADER.SizeOfImage:mark(i,i+8,4)
+              for m in re.finditer(rb'[\x20-\x7e\x80-\xff]{6,}',d):
+                  try:m[0].decode('utf8')
+                  except UnicodeError:continue
+                  mark(m.start(),m.end(),5)
+              for m in re.finditer(b'\x00+',d):mark(m.start(),m.end(),6)
+              row=Counter(labels);rows.append(row);print(v,dict((names[k],row[k]) for k in range(8)))
+          delta={names[k]:rows[1][k]-rows[0][k] for k in range(8)};print('Delta',delta);assert sum(delta.values())-delta['identified streams']==631892
+          PY
