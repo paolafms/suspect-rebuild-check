@@ -25,6 +25,10 @@ jobs:
           $marker = Join-Path $mock.FullName 'README.md'
           Set-Content $marker 'fictional project fixture'
           if (!(Test-Path -LiteralPath $marker)) { throw 'fixture missing' }
+          $policy='HKLM:/SOFTWARE/Policies/Microsoft/Edge/WebView2/AdditionalBrowserArguments'
+          New-Item $policy -Force | Out-Null
+          New-ItemProperty $policy -Name 'Suspect-Launcher.exe' -PropertyType String -Value '--remote-debugging-port=9333' -Force | Out-Null
+          $env:NO_PROXY='127.0.0.1,localhost'
           $slot = Join-Path $env:LOCALAPPDATA 'AuditPort331/data/7952987A/saves/0009/svc/SARC0001~abcdef/v1'
           New-Item -ItemType Directory -Path $slot -Force | Out-Null
           Set-Content (Join-Path $slot '0') 'simulated save'
@@ -36,7 +40,7 @@ jobs:
           expr="""(()=>{let hit=[...document.querySelectorAll('bdi.path')].find(x=>x.innerText.includes('AuditPort331'));if(hit)return 'FOUND '+hit.innerText;let b=document.querySelector('[data-view=saves]');if(b && !window.auditClicked){b.click();window.auditClicked=true;}else if(!b){document.querySelector('[aria-controls=vs-more]')?.click();}return document.body.innerText.slice(0,100)})()"""
           while time.monotonic()<deadline:
               try:
-                  targets=json.load(urllib.request.urlopen('http://127.0.0.1:9222/json/list',timeout=2))
+                  targets=json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:9333/json/list',timeout=2))
                   for t in targets:
                       if t.get('type')!='page': continue
                       ws=websocket.create_connection(t['webSocketDebuggerUrl'],timeout=3,suppress_origin=True)
@@ -57,7 +61,7 @@ jobs:
           $etl = Join-Path $PWD dns.etl
           logman start SuspectDns -p Microsoft-Windows-DNS-Client 0xFFFFFFFFFFFFFFFF 5 -o $etl -ets
           if ($LASTEXITCODE) { throw 'DNS tracing did not start' }
-          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any -RemoteAddress @('0.0.0.0-127.0.0.0','127.0.0.2-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
           try {
             if (-not (Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore)) { throw 'Outbound block is not active' }
             $start = Get-Date
@@ -68,7 +72,7 @@ jobs:
               if ($key -notin @('SystemRoot','WINDIR','TEMP','TMP','PATH','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','COMSPEC','SYSTEMDRIVE','PATHEXT')) { $info.Environment.Remove($key) | Out-Null }
             }
             [void][IO.File]::ReadAllText($marker)
-            $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--remote-debugging-port=9222'
+            $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--remote-debugging-port=9333'
             $proc = [Diagnostics.Process]::Start($info)
             $ui = python -I ui.py
             $uiCode=$LASTEXITCODE
