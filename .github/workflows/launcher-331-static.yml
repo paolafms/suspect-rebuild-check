@@ -1,0 +1,29 @@
+name: Compare launcher 3.3.0 and 3.3.1
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/launcher-331-static.yml']
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compare release files without executing them
+        shell: bash
+        run: |
+          set -eu
+          base=https://github.com/DKSus17/Suspect
+          for v in 3.3.0 3.3.1; do
+            curl -fsSL "$base/releases/download/v$v/Suspect-Launcher.exe" -o "$v.exe"
+            objdump -p "$v.exe" | sed -n '/DLL Name:/p' | sort -u > "$v.imports"
+            strings -n 8 "$v.exe" | grep -Eo 'https?://[A-Za-z0-9.-]+' | sort -u > "$v.hosts" || true
+          done
+          echo '241cfddbddbfd9baab6332fb947fea5511e3b99e7491ab00d5fe87965cbe218d  3.3.0.exe' | sha256sum -c
+          echo '7fbbc8034f2ae7594c3e30021152c5b96496a4ae6d08093f532a4d04f5e727f7  3.3.1.exe' | sha256sum -c
+          git clone --quiet --bare --filter=blob:none "$base" source.git
+          {
+            echo '### Static comparison'; echo '~~~~'; sha256sum *.exe; wc -c *.exe
+            for item in imports hosts; do echo "Changes: $item"; diff -u "3.3.0.$item" "3.3.1.$item" || true; done
+            git --git-dir=source.git diff --stat v3.3.0 v3.3.1
+            echo '~~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
