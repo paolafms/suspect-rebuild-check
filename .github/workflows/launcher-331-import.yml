@@ -1,0 +1,141 @@
+name: Suspect Launcher 3.3.1 saved game import
+on:
+  push:
+    paths: ['.github/workflows/launcher-331-import.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  observe:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Monitor official executable without game files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile procmon.zip
+          Expand-Archive procmon.zip tools
+          $mon = (Resolve-Path tools/Procmon64.exe).Path
+          if ((Get-AuthenticodeSignature $mon).Status -ne 'Valid') { throw 'Procmon signature invalid' }
+          Invoke-WebRequest https://github.com/DKSus17/Suspect/releases/download/v3.3.1/Suspect-Launcher.exe -OutFile Suspect-Launcher.exe
+          $exe = (Resolve-Path Suspect-Launcher.exe).Path
+          if ((Get-FileHash $exe).Hash -ne '7fbbc8034f2ae7594c3e30021152c5b96496a4ae6d08093f532a4d04f5e727f7') { throw 'Unexpected release hash' }
+          $projects = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'Docs/claude/projetos'))
+          $mock = New-Item -Type Directory -Path (Join-Path $projects 'crm-demo') -Force
+          $marker = Join-Path $mock.FullName 'README.md'
+          Set-Content $marker 'fictional project fixture'
+          if (!(Test-Path -LiteralPath $marker)) { throw 'fixture missing' }
+          $policy='HKLM:/SOFTWARE/Policies/Microsoft/Edge/WebView2/AdditionalBrowserArguments'
+          New-Item $policy -Force | Out-Null
+          New-ItemProperty $policy -Name 'Suspect-Launcher.exe' -PropertyType String -Value '--remote-debugging-port=9333' -Force | Out-Null
+          $env:NO_PROXY='127.0.0.1,localhost'
+          $slot = Join-Path $env:LOCALAPPDATA 'AuditPort331/data/7952987A/saves/0009/svc/SARC0001~abcdef/v1'
+          New-Item -ItemType Directory -Path $slot -Force | Out-Null
+          Set-Content (Join-Path $slot '0') ([guid]::NewGuid().ToString())
+          $orig=Join-Path $slot '0'
+          $before=(Get-FileHash $orig).Hash
+          $mtime=(Get-Item $orig).LastWriteTimeUtc.Ticks
+          python -m pip install --quiet websocket-client==1.8.0
+          if ($LASTEXITCODE) { throw 'automation unavailable' }
+          @'
+          import time, json, urllib.request, websocket
+          deadline=time.monotonic()+45
+          expr="""(()=>{let hit=[...document.querySelectorAll('bdi.path')].find(x=>x.innerText.includes('AuditPort331'));if(hit){let btn=[...document.querySelectorAll('button[data-focus]')].find(e=>e.dataset.focus==='saves-'+hit.innerText);if(btn && !btn.disabled){btn.click();return 'FOUND import clicked '+hit.innerText;}} let b=document.querySelector('[data-view=saves]');if(b && !window.auditClicked){b.click();window.auditClicked=true;}else if(!b){document.querySelector('[aria-controls=vs-more]')?.click();}return document.body.innerText.slice(0,100)})()"""
+          while time.monotonic()<deadline:
+              try:
+                  targets=json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:9333/json/list',timeout=2))
+                  for t in targets:
+                      if t.get('type')!='page': continue
+                      ws=websocket.create_connection(t['webSocketDebuggerUrl'],timeout=3,suppress_origin=True)
+                      ws.send(json.dumps({'id':1,'method':'Runtime.evaluate','params':{'expression':expr,'returnByValue':True}}))
+                      result=json.loads(ws.recv()).get('result',{}).get('result',{}).get('value','');ws.close()
+                      if result.startswith('FOUND '): print(result);raise SystemExit(0)
+              except Exception as e: result=str(e)
+              time.sleep(0.7)
+          print('UI unavailable: '+str(result));raise SystemExit(2)
+          '@ | Set-Content ui.py
+          $pml = Join-Path $PWD audit.pml
+          $csv = Join-Path $PWD audit.csv
+          auditpol /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable
+          if ($LASTEXITCODE) { throw 'WFP audit configuration failed' }
+          if (Get-NetFirewallProfile | Where-Object { -not $_.Enabled }) { throw 'Firewall profile disabled' }
+          Start-Process $mon -ArgumentList "/AcceptEula /Quiet /Minimized /BackingFile $pml"
+          Start-Process $mon -ArgumentList '/WaitForIdle' -Wait
+          $etl = Join-Path $PWD dns.etl
+          logman start SuspectDns -p Microsoft-Windows-DNS-Client 0xFFFFFFFFFFFFFFFF 5 -o $etl -ets
+          if ($LASTEXITCODE) { throw 'DNS tracing did not start' }
+          $rule = New-NetFirewallRule -DisplayName 'Startup audit deny all outbound' -Direction Outbound -Action Block -Profile Any -RemoteAddress @('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          try {
+            if (-not (Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore)) { throw 'Outbound block is not active' }
+            $start = Get-Date
+            $info = [Diagnostics.ProcessStartInfo]::new($exe)
+            $info.WorkingDirectory = $PWD.Path
+            $info.UseShellExecute = $false
+            foreach ($key in @($info.Environment.Keys)) {
+              if ($key -notin @('SystemRoot','WINDIR','TEMP','TMP','PATH','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','COMSPEC','SYSTEMDRIVE','PATHEXT')) { $info.Environment.Remove($key) | Out-Null }
+            }
+            [void][IO.File]::ReadAllText($marker)
+            $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']='--remote-debugging-port=9333'
+            $proc = [Diagnostics.Process]::Start($info)
+            $ui = python -I ui.py
+            $uiCode=$LASTEXITCODE
+            Start-Sleep -Seconds 3
+            $proc.Refresh()
+            $exited = $proc.HasExited
+            $exitCode = if ($exited) { $proc.ExitCode } else { $null }
+            logman stop SuspectDns -ets
+            $dnsStopCode = $LASTEXITCODE
+            Write-Output "DNS trace stop exit=$dnsStopCode"
+            Start-Process $mon -ArgumentList '/Terminate' -Wait
+            Start-Process $mon -ArgumentList "/AcceptEula /Quiet /OpenLog $pml /SaveAs $csv" -Wait
+            $ids = [Collections.Generic.HashSet[int]]::new()
+            $ids.Add($proc.Id) | Out-Null
+            $rows = Import-Csv $csv
+            do {
+              $count = $ids.Count
+              foreach ($row in $rows) {
+                if ($row.Operation -eq 'Process Create' -and $ids.Contains([int]$row.PID) -and $row.Detail -match '^PID: (\d+)') { $ids.Add([int]$Matches[1]) | Out-Null }
+              }
+            } while ($ids.Count -gt $count)
+            foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            $end = Get-Date
+          } finally {
+            if ($null -eq $dnsStopCode) { logman stop SuspectDns -ets }
+            if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
+            Remove-NetFirewallRule -Name $rule.Name
+          }
+          $events = @($rows | Where-Object { $ids.Contains([int]$_.PID) })
+          if (-not $events.Count) { throw 'No target events captured' }
+          $blocked = @(Get-WinEvent -FilterHashtable @{LogName='Security'; Id=5157; StartTime=$start; EndTime=$end} -ErrorAction SilentlyContinue | ForEach-Object {
+            $fields = @{}
+            foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) { $fields[$field.Name] = $field.'#text' }
+            if ($fields.ProcessID -match '^\d+$' -and $ids.Contains([int]$fields.ProcessID)) {
+              [pscustomobject]@{ pid=$fields.ProcessID; address=$fields.DestAddress; port=$fields.DestPort; protocol=$fields.Protocol }
+            }
+          })
+          $dns = @(Get-WinEvent -Path $etl -Oldest -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($ids.Contains([int]$_.ProcessId)) {
+              $d = @{}
+              foreach ($f in ([xml]$_.ToXml()).Event.EventData.Data) { if ($f.Name -match 'QueryName|QueryType|QueryStatus|HostName') { $d[$f.Name] = $f.'#text' } }
+              if ($d.Count) { [pscustomobject]@{ pid=$_.ProcessId; event=$_.Id; data=$d } }
+            }
+          })
+          $after=(Get-FileHash $orig).Hash
+          $copies=@($events | Where-Object { $_.Operation -eq 'WriteFile' -and $_.Path -ne $orig } | Select-Object -ExpandProperty Path -Unique | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-Item -LiteralPath $_).Length -eq (Get-Item $orig).Length } | Where-Object { (Get-FileHash -LiteralPath $_).Hash -eq $before })
+          $result = [ordered]@{
+            originalBefore=$before; originalAfter=$after; originalTimeUnchanged=((Get-Item $orig).LastWriteTimeUtc.Ticks -eq $mtime); identicalCopies=$copies
+            originalChanges=@($events | Where-Object { $_.Path -like '*AuditPort331*' -and $_.Operation -match 'WriteFile|Rename|Disposition|SetBasic|SetEndOfFile' } | Select-Object Operation,Path,Result)
+            exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
+            ui=$ui; uiCode=$uiCode; saveEvents=@($events | Where-Object { $_.Path -like '*AuditPort331*' }).Count; projectRoot=$projects; projectEvents=@($events | Where-Object { $_.Path -eq $projects -or $_.Path.StartsWith($projects+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) } | Select-Object 'Process Name',Operation,Path,Result)
+            markerReads=@($rows | Where-Object { $_.Path -eq $marker -and $_.PID -eq $PID -and $_.Operation -eq 'ReadFile' }).Count
+            dnsStopCode=$dnsStopCode
+            attribution=@($dns | ForEach-Object { $q=$_; $n=$events | Where-Object PID -eq $q.pid | Select-Object -First 1; "$($q.pid) $($n.'Process Name') $($q.data.QueryName) $($q.data.HostName)" } | Sort-Object -Unique)
+            processes=@($events.'Process Name' | Sort-Object -Unique)
+            domains=@($dns | ForEach-Object { $_.data.QueryName; $_.data.HostName } | Where-Object { $_ } | Sort-Object -Unique)
+            blockedCount=$blocked.Count; dnsEvents=$dns.Count
+            noteworthy=@($events | Where-Object { $_.Operation -match 'Write|SetValue|Process |TCP|UDP|Rename|Delete' } | Select-Object -First 6 'Process Name',Operation,Path,Result)
+          }
+          $json = $result | ConvertTo-Json -Depth 6
+          $json
+          ('~~~json' + [Environment]::NewLine + $json + [Environment]::NewLine + '~~~') | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($uiCode -or !$copies.Count) { throw 'Import not demonstrated' }
