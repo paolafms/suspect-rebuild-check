@@ -45,11 +45,15 @@ jobs:
             foreach ($key in @($info.Environment.Keys)) {
               if ($key -notin @('SystemRoot','WINDIR','TEMP','TMP','PATH','USERPROFILE','LOCALAPPDATA','APPDATA','PROGRAMDATA','COMSPEC','SYSTEMDRIVE','PATHEXT')) { $info.Environment.Remove($key) | Out-Null }
             }
+            [void][IO.File]::ReadAllText($marker)
             $proc = [Diagnostics.Process]::Start($info)
             Start-Sleep -Seconds 30
             $proc.Refresh()
             $exited = $proc.HasExited
             $exitCode = if ($exited) { $proc.ExitCode } else { $null }
+            logman stop SuspectDns -ets
+            $dnsStopCode = $LASTEXITCODE
+            Write-Output "DNS trace stop exit=$dnsStopCode"
             Start-Process $mon -ArgumentList '/Terminate' -Wait
             Start-Process $mon -ArgumentList "/AcceptEula /Quiet /OpenLog $pml /SaveAs $csv" -Wait
             $ids = [Collections.Generic.HashSet[int]]::new()
@@ -64,7 +68,7 @@ jobs:
             foreach ($id in $ids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
             $end = Get-Date
           } finally {
-            logman stop SuspectDns -ets
+            if ($null -eq $dnsStopCode) { logman stop SuspectDns -ets }
             if ($proc -and -not $proc.HasExited) { taskkill /PID $proc.Id /T /F | Out-Null }
             Remove-NetFirewallRule -Name $rule.Name
           }
@@ -87,6 +91,9 @@ jobs:
           $result = [ordered]@{
             exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
             projectRoot=$projects; projectEvents=@($events | Where-Object { $_.Path -eq $projects -or $_.Path.StartsWith($projects+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) } | Select-Object 'Process Name',Operation,Path,Result)
+            markerReads=@($rows | Where-Object { $_.Path -eq $marker -and $_.PID -eq $PID -and $_.Operation -eq 'ReadFile' }).Count
+            dnsStopCode=$dnsStopCode
+            attribution=@($dns | ForEach-Object { $q=$_; $n=$events | Where-Object PID -eq $q.pid | Select-Object -First 1; "$($q.pid) $($n.'Process Name') $($q.data.QueryName) $($q.data.HostName)" } | Sort-Object -Unique)
             processes=@($events.'Process Name' | Sort-Object -Unique)
             domains=@($dns | ForEach-Object { $_.data.QueryName; $_.data.HostName } | Where-Object { $_ } | Sort-Object -Unique)
             blockedCount=$blocked.Count; dnsEvents=$dns.Count
