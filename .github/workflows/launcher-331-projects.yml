@@ -20,9 +20,11 @@ jobs:
           Invoke-WebRequest https://github.com/DKSus17/Suspect/releases/download/v3.3.1/Suspect-Launcher.exe -OutFile Suspect-Launcher.exe
           $exe = (Resolve-Path Suspect-Launcher.exe).Path
           if ((Get-FileHash $exe).Hash -ne '7fbbc8034f2ae7594c3e30021152c5b96496a4ae6d08093f532a4d04f5e727f7') { throw 'Unexpected release hash' }
-          $projects = Join-Path $env:USERPROFILE 'Docsclaudeprojetos'
-          $mock = New-Item -Type Directory -Path "$projectscrm-demo" -Force
-          Set-Content "$mockREADME.md" 'fictional project fixture'
+          $projects = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE 'Docs/claude/projetos'))
+          $mock = New-Item -Type Directory -Path (Join-Path $projects 'crm-demo') -Force
+          $marker = Join-Path $mock.FullName 'README.md'
+          Set-Content $marker 'fictional project fixture'
+          if (!(Test-Path -LiteralPath $marker)) { throw 'fixture missing' }
           $pml = Join-Path $PWD audit.pml
           $csv = Join-Path $PWD audit.csv
           auditpol /set '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}' /failure:enable
@@ -84,10 +86,10 @@ jobs:
           })
           $result = [ordered]@{
             exited=$exited; exitCode=$exitCode; pids=@($ids); captured=$events.Count
-            projectRoot=$projects; projectEvents=@($events | Where-Object { $_.Path -eq $projects -or $_.Path.StartsWith($projects+'',[StringComparison]::OrdinalIgnoreCase) } | Select-Object 'Process Name',Operation,Path,Result)
+            projectRoot=$projects; projectEvents=@($events | Where-Object { $_.Path -eq $projects -or $_.Path.StartsWith($projects+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) } | Select-Object 'Process Name',Operation,Path,Result)
             processes=@($events.'Process Name' | Sort-Object -Unique)
-            operations=@($events | Group-Object Operation | Sort-Object Count -Descending | Select-Object Name,Count)
-            dns=$dns; blockedConnections=$blocked
+            domains=@($dns | ForEach-Object { $_.data.QueryName; $_.data.HostName } | Where-Object { $_ } | Sort-Object -Unique)
+            blockedCount=$blocked.Count; dnsEvents=$dns.Count
             noteworthy=@($events | Where-Object { $_.Operation -match 'Write|SetValue|Process |TCP|UDP|Rename|Delete' } | Select-Object -First 6 'Process Name',Operation,Path,Result)
           }
           $json = $result | ConvertTo-Json -Depth 6
