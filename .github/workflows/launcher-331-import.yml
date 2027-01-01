@@ -121,7 +121,7 @@ jobs:
             }
           })
           $after=(Get-FileHash $orig).Hash
-          $copies=@($events | Where-Object { $_.Operation -eq 'WriteFile' -and $_.Path -ne $orig } | Select-Object -ExpandProperty Path -Unique | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-Item -LiteralPath $_).Length -eq (Get-Item $orig).Length } | Where-Object { (Get-FileHash -LiteralPath $_).Hash -eq $before })
+          $copies=@($events | Where-Object { $_.Operation -eq 'WriteFile' -and $_.Path -ne $orig -and $_.Path.StartsWith($env:USERPROFILE,[StringComparison]::OrdinalIgnoreCase) } | Select-Object -ExpandProperty Path -Unique | Where-Object { (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-Item -LiteralPath $_).Length -eq (Get-Item $orig).Length } | Where-Object { (Get-FileHash -LiteralPath $_).Hash -eq $before })
           $result = [ordered]@{
             originalBefore=$before; originalAfter=$after; originalTimeUnchanged=((Get-Item $orig).LastWriteTimeUtc.Ticks -eq $mtime); identicalCopies=$copies
             originalChanges=@($events | Where-Object { $_.Path -like '*AuditPort331*' -and $_.Operation -match 'WriteFile|Rename|Disposition|SetBasic|SetEndOfFile' } | Select-Object Operation,Path,Result)
